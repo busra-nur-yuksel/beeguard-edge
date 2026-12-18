@@ -1,0 +1,98 @@
+# Overlay: custom YOLO11n wildlife model + COCO YOLO11n human safety detector.
+#
+#   python main.py --config configs/wildlife.toml --source video --video clip.mp4
+#
+# Model files live in models/ and are NOT committed (see .gitignore):
+#   models/beeguard_yolo11n_wildlife_best.pt
+#     copy of E:\bear_project1\beeguard_yolo11n_wildlife_best.pt
+#     sha256 b59c96468db251c8a7b2b7b664321acf9b7853c22aab670c2781a02dcdeff58a
+#   models/yolo11n.pt  (official Ultralytics COCO weights, v8.4.0 release asset)
+#     sha256 0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1
+
+[vision]
+detector = "yolo"
+# Deterrence on real hardware additionally needs this to be confirmed with
+# field footage (Stage 5). It stays false until then.
+human_detection_validated = false
+
+[vision.wildlife_model]
+enabled = true
+path = "models/beeguard_yolo11n_wildlife_best.pt"
+imgsz = 640                  # training size (train_args.imgsz)
+conf = 0.25                  # model pre-filter; the policy applies species min_confidence
+iou = 0.45
+max_det = 20
+device = "cpu"
+
+# Verified from the model file metadata (model.names), 18 Dec 2026.
+# The detector refuses to start if the file does not contain exactly these.
+[vision.wildlife_model.expected_classes]
+"0" = "Badger"
+"1" = "Bear"
+"2" = "Boar"
+"3" = "Hedgehog"
+"4" = "Marten"
+
+[vision.wildlife_model.label_map]   # model class name -> BeeGuard label
+Badger = "badger"
+Bear = "bear"
+Boar = "wild_boar"
+Hedgehog = "hedgehog"
+Marten = "marten"
+
+[vision.human_model]         # the wildlife model has NO person class
+enabled = true
+path = "models/yolo11n.pt"
+imgsz = 640
+conf = 0.2                   # <= vision.human_min_confidence (0.25)
+iou = 0.45
+max_det = 20
+device = "cpu"
+person_class_id = 0          # COCO "person", verified at load
+person_class_name = "person"
+label = "person"
+mode = "always"              # "gated" = only on frames where the wildlife model sees something
+gate_hold_s = 2.0            # gated: keep checking this long after the last wildlife detection
+
+# All five model classes are deterrence targets (user decision, 18 Dec 2026).
+# Durations and thresholds are PLACEHOLDERS (validated = false): not approved
+# for field use; deterrence stays disabled unless deterrence.enabled = true.
+[deterrence.species.bear]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 5
+validated = false
+
+[deterrence.species.wild_boar]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 4
+validated = false
+
+[deterrence.species.badger]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 3
+validated = false
+
+[deterrence.species.marten]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 2
+validated = false
+
+[deterrence.species.hedgehog]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 1
+validated = false

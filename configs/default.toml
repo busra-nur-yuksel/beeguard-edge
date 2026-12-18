@@ -102,6 +102,46 @@ human_labels = ["person"]    # model class names treated as human (model not pro
 human_min_confidence = 0.25  # humans block deterrence already at low confidence
 unknown_block_confidence = 0.25  # unmapped labels at/above this block deterrence
 human_detection_validated = false  # must be true before deterrence on real hardware
+detector = "none"            # "none" | "yolo" (see configs/wildlife.toml)
+inference_threads = 0        # torch CPU threads, 0 = default. Pi 4: try 3 (one core left for control)
+warmup = true                # one dummy inference per model at startup (first call is slow)
+# source: "mock" | "camera" (Picamera2, needs system.mode = "real") | "video" | "images"
+
+[vision.camera]              # Raspberry Pi Camera Module 2 NoIR (IMX219) via Picamera2
+width = 820                  # ISP output size (scaled from the sensor mode)
+height = 616
+fps = 10.0                   # PLACEHOLDER until measured on the Pi 4
+sensor_width = 1640          # 2x2 binned mode keeps the full field of view
+sensor_height = 1232
+capture_timeout_s = 2.0      # "frame start timeout" -> error result, never a hang
+camera_index = 0
+validated = false
+
+[vision.video]               # recorded video file (development / benchmarks)
+path = ""
+loop = true
+realtime = true              # pace at the file FPS; false = as fast as possible
+
+[vision.images]              # folder of still images (development / benchmarks)
+directory = ""
+loop = true
+interval_s = 0.2
+
+[vision.quality]             # frames failing these checks are never used for deterrence
+enabled = true
+max_frame_age_s = 0.5        # captured too long ago -> stale
+min_mean_luma = 25.0         # darker -> "dark" (no IR illuminator yet)
+max_mean_luma = 245.0        # brighter -> "overexposed"
+min_luma_std = 4.0           # almost uniform -> "flat" (covered lens, black frame)
+min_laplacian_var = 30.0     # less detail -> "blurry"
+analysis_width = 320         # frames are downscaled to this width for the checks
+validated = false            # thresholds PLACEHOLDER until checked with real footage
+
+[vision.wildlife_model]      # configured in configs/wildlife.toml
+enabled = false
+
+[vision.human_model]         # COCO person detector, configured in configs/wildlife.toml
+enabled = false
 
 [deterrence]
 enabled = false              # explicit opt-in; independent of system.dry_run

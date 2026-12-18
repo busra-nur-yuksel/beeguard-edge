@@ -6,19 +6,23 @@ typos cannot silently fall back to defaults.
 
 from __future__ import annotations
 
+import copy
 import math
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "default.toml"
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "configs" / "default.toml"
 
 VALID_MODES = ("mock", "real")
 VALID_PROFILES = ("prototype", "field")
 VALID_SHUTDOWN_BEHAVIORS = ("hold", "release")
 VALID_PIN_FACTORIES = ("lgpio", "default")
-VALID_VISION_SOURCES = ("mock",)  # "camera" / "video" arrive in Stage 3
+VALID_VISION_SOURCES = ("mock", "camera", "video", "images")
+VALID_DETECTORS = ("none", "yolo")
+VALID_HUMAN_MODES = ("always", "gated")
 REQUIRED_RELAY_CHANNELS = ("light", "siren")
 I2C_PINS = (2, 3)  # BCM SDA/SCL of I2C bus 1, used by the PCA9685 HAT
 
@@ -103,6 +107,77 @@ class ControllerConfig:
 
 
 @dataclass(frozen=True)
+class CameraConfig:
+    """Picamera2 / IMX219 NoIR. Output is scaled by the ISP from the sensor mode."""
+
+    width: int = 820
+    height: int = 616
+    fps: float = 10.0
+    sensor_width: int = 1640  # 2x2 binned full-FOV IMX219 mode
+    sensor_height: int = 1232
+    capture_timeout_s: float = 2.0
+    camera_index: int = 0
+    validated: bool = False
+
+
+@dataclass(frozen=True)
+class VideoConfig:
+    path: str = ""
+    loop: bool = True
+    realtime: bool = True  # pace frames at the file's FPS
+
+
+@dataclass(frozen=True)
+class ImagesConfig:
+    directory: str = ""
+    loop: bool = True
+    interval_s: float = 0.2
+
+
+@dataclass(frozen=True)
+class QualityConfig:
+    enabled: bool = True
+    max_frame_age_s: float = 0.5
+    min_mean_luma: float = 25.0
+    max_mean_luma: float = 245.0
+    min_luma_std: float = 4.0
+    min_laplacian_var: float = 30.0
+    analysis_width: int = 320
+    validated: bool = False
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    enabled: bool = False
+    path: str = ""
+    imgsz: int = 640
+    conf: float = 0.25
+    iou: float = 0.45
+    max_det: int = 20
+    device: str = "cpu"
+    expected_classes: dict[int, str] = field(default_factory=dict)
+    """Exact class-id -> name table the model file must contain."""
+    label_map: dict[str, str] = field(default_factory=dict)
+    """Model class name -> BeeGuard label (policy key)."""
+
+
+@dataclass(frozen=True)
+class HumanModelConfig:
+    enabled: bool = False
+    path: str = ""
+    imgsz: int = 640
+    conf: float = 0.2
+    iou: float = 0.45
+    max_det: int = 20
+    device: str = "cpu"
+    person_class_id: int = 0
+    person_class_name: str = "person"
+    label: str = "person"
+    mode: str = "always"  # "always" | "gated" (only when wildlife sees something)
+    gate_hold_s: float = 2.0
+
+
+@dataclass(frozen=True)
 class VisionConfig:
     source: str = "mock"
     result_stale_s: float = 1.0
@@ -113,6 +188,15 @@ class VisionConfig:
     human_min_confidence: float = 0.25
     unknown_block_confidence: float = 0.25
     human_detection_validated: bool = False
+    detector: str = "none"
+    inference_threads: int = 0  # torch CPU threads; 0 = library default
+    warmup: bool = True  # run one dummy inference per model at startup
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    video: VideoConfig = field(default_factory=VideoConfig)
+    images: ImagesConfig = field(default_factory=ImagesConfig)
+    quality: QualityConfig = field(default_factory=QualityConfig)
+    wildlife_model: ModelConfig = field(default_factory=ModelConfig)
+    human_model: HumanModelConfig = field(default_factory=HumanModelConfig)
 
 
 @dataclass(frozen=True)
@@ -407,9 +491,83 @@ def _parse_controller(t: dict[str, Any]) -> ControllerConfig:
     return cfg
 
 
+_KINDS = {"int": int, "float": float, "bool": bool, "str": str}
+
+
+def _parse_flat(t: dict[str, Any], cls: type, where: str, **extra: Any) -> Any:
+    """Parse a table into a dataclass whose fields are int/float/bool/str."""
+    values: dict[str, Any] = dict(extra)
+    defaults = cls()
+    for f in fields(cls):
+        if f.name in extra:
+            continue
+        kind = _KINDS.get(str(f.type))
+        if kind is None:
+            raise TypeError(f"_parse_flat cannot handle {cls.__name__}.{f.name}: {f.type}")
+        values[f.name] = _take(t, f.name, kind, where, getattr(defaults, f.name))
+    _no_leftovers(t, where)
+    return cls(**values)
+
+
+def _str_table(t: dict[str, Any], key: str, where: str) -> dict[str, str]:
+    raw = _table(t, key, where)
+    if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items()):
+        raise ConfigError(f"{where}.{key} must map non-empty strings to non-empty strings")
+    return raw
+
+
+def _check_model_common(cfg: ModelConfig | HumanModelConfig, where: str) -> None:
+    if cfg.enabled and not cfg.path:
+        raise ConfigError(f"{where}.path is required when enabled")
+    if not 32 <= cfg.imgsz <= 1920 or cfg.imgsz % 32:
+        raise ConfigError(f"{where}.imgsz must be a multiple of 32 in 32..1920")
+    _fraction(cfg.conf, f"{where}.conf")
+    _fraction(cfg.iou, f"{where}.iou")
+    if cfg.max_det < 1:
+        raise ConfigError(f"{where}.max_det must be >= 1")
+
+
+def _parse_wildlife_model(t: dict[str, Any]) -> ModelConfig:
+    w = "vision.wildlife_model"
+    raw_classes = _str_table(t, "expected_classes", w)
+    try:
+        classes = {int(k): v for k, v in raw_classes.items()}
+    except ValueError as exc:
+        raise ConfigError(f"{w}.expected_classes keys must be class ids, e.g. \"0\"") from exc
+    label_map = _str_table(t, "label_map", w)
+    cfg = _parse_flat(t, ModelConfig, w, expected_classes=classes, label_map=label_map)
+    _check_model_common(cfg, w)
+    if cfg.enabled:
+        if not classes:
+            raise ConfigError(f"{w}.expected_classes is required when enabled")
+        unmapped = sorted(set(classes.values()) - set(label_map))
+        if unmapped:
+            raise ConfigError(f"{w}.label_map missing model classes: {unmapped}")
+        extra = sorted(set(label_map) - set(classes.values()))
+        if extra:
+            raise ConfigError(f"{w}.label_map has names not in expected_classes: {extra}")
+    return cfg
+
+
+def _parse_human_model(t: dict[str, Any]) -> HumanModelConfig:
+    w = "vision.human_model"
+    cfg = _parse_flat(t, HumanModelConfig, w)
+    _check_model_common(cfg, w)
+    if cfg.mode not in VALID_HUMAN_MODES:
+        raise ConfigError(f"{w}.mode must be one of {VALID_HUMAN_MODES}")
+    _positive(cfg.gate_hold_s, f"{w}.gate_hold_s")
+    return cfg
+
+
 def _parse_vision(t: dict[str, Any]) -> VisionConfig:
     w = "vision"
     d = VisionConfig()
+    camera = _parse_flat(_table(t, "camera", w), CameraConfig, "vision.camera")
+    video = _parse_flat(_table(t, "video", w), VideoConfig, "vision.video")
+    images = _parse_flat(_table(t, "images", w), ImagesConfig, "vision.images")
+    quality = _parse_flat(_table(t, "quality", w), QualityConfig, "vision.quality")
+    wildlife = _parse_wildlife_model(_table(t, "wildlife_model", w))
+    human = _parse_human_model(_table(t, "human_model", w))
     labels = _take(t, "human_labels", list, w, list(d.human_labels))
     if not all(isinstance(x, str) and x for x in labels):
         raise ConfigError("vision.human_labels must be a list of non-empty strings")
@@ -427,10 +585,32 @@ def _parse_vision(t: dict[str, Any]) -> VisionConfig:
         human_detection_validated=_take(
             t, "human_detection_validated", bool, w, d.human_detection_validated
         ),
+        detector=_take(t, "detector", str, w, d.detector),
+        inference_threads=_take(t, "inference_threads", int, w, d.inference_threads),
+        warmup=_take(t, "warmup", bool, w, d.warmup),
+        camera=camera,
+        video=video,
+        images=images,
+        quality=quality,
+        wildlife_model=wildlife,
+        human_model=human,
     )
     _no_leftovers(t, w)
     if cfg.source not in VALID_VISION_SOURCES:
-        raise ConfigError(f"vision.source must be one of {VALID_VISION_SOURCES} (Stage 2)")
+        raise ConfigError(f"vision.source must be one of {VALID_VISION_SOURCES}")
+    if cfg.detector not in VALID_DETECTORS:
+        raise ConfigError(f"vision.detector must be one of {VALID_DETECTORS}")
+    if not 0 <= cfg.inference_threads <= 64:
+        raise ConfigError("vision.inference_threads must be within 0..64 (0 = default)")
+    if cfg.source == "video" and not video.path:
+        raise ConfigError("vision.source 'video' requires vision.video.path")
+    if cfg.source == "images" and not images.directory:
+        raise ConfigError("vision.source 'images' requires vision.images.directory")
+    if cfg.detector == "yolo" and not wildlife.enabled:
+        raise ConfigError("vision.detector 'yolo' requires vision.wildlife_model.enabled")
+    _check_camera(camera)
+    _check_quality(quality)
+    _positive(images.interval_s, "vision.images.interval_s", allow_zero=True)
     _positive(cfg.result_stale_s, "vision.result_stale_s")
     _positive(cfg.startup_grace_s, "vision.startup_grace_s", allow_zero=True)
     if cfg.confirm_frames < 2:
@@ -440,6 +620,30 @@ def _parse_vision(t: dict[str, Any]) -> VisionConfig:
     _fraction(cfg.human_min_confidence, "vision.human_min_confidence")
     _fraction(cfg.unknown_block_confidence, "vision.unknown_block_confidence")
     return cfg
+
+
+def _check_camera(c: CameraConfig) -> None:
+    w = "vision.camera"
+    if not (64 <= c.width <= 3280 and 64 <= c.height <= 2464):
+        raise ConfigError(f"{w}: width/height outside the IMX219 range")
+    if not (c.sensor_width, c.sensor_height) in ((1640, 1232), (1920, 1080), (3280, 2464), (640, 480)):
+        raise ConfigError(f"{w}: sensor_width/height must be an IMX219 mode")
+    if not 0.5 <= c.fps <= 90:
+        raise ConfigError(f"{w}.fps must be within 0.5..90")
+    _positive(c.capture_timeout_s, f"{w}.capture_timeout_s")
+    if c.camera_index < 0:
+        raise ConfigError(f"{w}.camera_index must be >= 0")
+
+
+def _check_quality(q: QualityConfig) -> None:
+    w = "vision.quality"
+    _positive(q.max_frame_age_s, f"{w}.max_frame_age_s")
+    if not 0 <= q.min_mean_luma < q.max_mean_luma <= 255:
+        raise ConfigError(f"{w}: need 0 <= min_mean_luma < max_mean_luma <= 255")
+    _positive(q.min_luma_std, f"{w}.min_luma_std", allow_zero=True)
+    _positive(q.min_laplacian_var, f"{w}.min_laplacian_var", allow_zero=True)
+    if not 32 <= q.analysis_width <= 1920:
+        raise ConfigError(f"{w}.analysis_width must be within 32..1920")
 
 
 def _parse_deterrence(t: dict[str, Any]) -> DeterrenceConfig:
@@ -516,6 +720,32 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
             raise ConfigError(f"{w}: durations exceed deterrence.max_session_s")
         if p.allowed and p.min_confidence < cfg.vision.human_min_confidence:
             raise ConfigError(f"{w}.min_confidence must be >= vision.human_min_confidence")
+    v = cfg.vision
+    if v.source == "camera" and cfg.system.mode != "real":
+        raise ConfigError("vision.source 'camera' requires system.mode = 'real' (mock never touches hardware)")
+    if v.detector == "yolo":
+        model_labels = set(v.wildlife_model.label_map.values())
+        clash = sorted(model_labels & humans)
+        if clash:
+            raise ConfigError(f"vision.wildlife_model.label_map maps to human labels: {clash}")
+        missing = sorted(set(cfg.deterrence.species) - model_labels)
+        if missing:
+            raise ConfigError(f"deterrence.species not produced by the model: {missing}")
+        min_species = min(
+            (p.min_confidence for p in cfg.deterrence.species.values() if p.allowed), default=1.0
+        )
+        if v.wildlife_model.conf > min(min_species, v.unknown_block_confidence):
+            raise ConfigError(
+                "vision.wildlife_model.conf must not exceed species min_confidence "
+                "or vision.unknown_block_confidence"
+            )
+    if v.human_model.enabled:
+        if v.human_model.label not in humans:
+            raise ConfigError("vision.human_model.label must be listed in vision.human_labels")
+        if v.human_model.conf > v.human_min_confidence:
+            raise ConfigError("vision.human_model.conf must not exceed vision.human_min_confidence")
+        if v.human_model.mode == "gated" and v.human_model.gate_hold_s < cfg.controller.target_lost_s:
+            raise ConfigError("vision.human_model.gate_hold_s must be >= controller.target_lost_s")
     if cfg.relay.heartbeat_timeout_s and cfg.relay.heartbeat_timeout_s < 2 * cfg.controller.loop_period_s:
         raise ConfigError("relay.heartbeat_timeout_s must be at least 2x controller.loop_period_s")
 
@@ -546,14 +776,51 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
     return cfg
 
 
-def load_config(path: str | Path | None = None) -> BeeGuardConfig:
-    """Load and validate a TOML config file (defaults to configs/default.toml)."""
-    p = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``overlay`` into a copy of ``base`` (tables merge, values replace)."""
+    out = copy.deepcopy(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def _read_toml(p: Path) -> dict[str, Any]:
     try:
         with p.open("rb") as fh:
-            raw = tomllib.load(fh)
+            return tomllib.load(fh)
     except FileNotFoundError as exc:
         raise ConfigError(f"config file not found: {p}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {p}: {exc}") from exc
-    return parse_config(raw, source=str(p))
+
+
+def load_config(
+    *paths: str | Path | None, overrides: dict[str, Any] | None = None
+) -> BeeGuardConfig:
+    """Load configs/default.toml, overlay each given file in order, then ``overrides``.
+
+    Every file is an overlay on the safe defaults, so a local file only has
+    to contain the values it changes.
+    """
+    files = [DEFAULT_CONFIG_PATH]
+    for path in paths:
+        if path is None:
+            continue
+        p = Path(path)
+        if p.resolve() != DEFAULT_CONFIG_PATH:
+            files.append(p)
+    raw: dict[str, Any] = {}
+    for f in files:
+        raw = deep_merge(raw, _read_toml(f))
+    if overrides:
+        raw = deep_merge(raw, overrides)
+    return parse_config(raw, source=" + ".join(str(f) for f in files))
+
+
+def resolve_path(path: str) -> Path:
+    """Resolve a config path relative to the project root."""
+    p = Path(path)
+    return p if p.is_absolute() else PROJECT_ROOT / p

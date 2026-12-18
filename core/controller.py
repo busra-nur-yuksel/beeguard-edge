@@ -86,9 +86,10 @@ class StartupError(RuntimeError):
 
 
 class VisionStatus(str, Enum):
-    OK = "ok"
+    OK = "ok"  # fresh, usable frame
+    UNUSABLE = "unusable"  # camera works, but frames are rejected (dark, blurry, ...)
     PENDING = "pending"  # activated, first result not yet due
-    UNRELIABLE = "unreliable"
+    UNRELIABLE = "unreliable"  # no fresh frame at all (camera/model failure or hang)
 
 
 class Controller:
@@ -130,6 +131,11 @@ class Controller:
         self._target_seen_at = 0.0
         self._vision_active_since = 0.0
         self._last_ok_at: float | None = None
+        self._last_alive_at: float | None = None
+        self._last_rejected: tuple[str, ...] = ()
+        # Deterrence only on frames a human detector has checked, whenever one is
+        # configured, and always on real actuators.
+        self._require_human_check = cfg.vision.human_model.enabled or cfg.actuators_live
         self._last_result_key: tuple[int, float] | None = None
         self._last_block: str | None = None
         self._last_deny: str | None = None
@@ -192,6 +198,8 @@ class Controller:
             self._critical(f"startup health check failed: {unhealthy}")
             return
         live_blockers = self._policy.live_blockers()
+        if self._cfg.actuators_live and not self._cfg.vision.human_model.enabled:
+            live_blockers.append("human detector not configured")
         if self._cfg.deterrence.enabled and live_blockers:
             self._rec.record("deterrence_blocked_on_live_hardware", blockers=live_blockers)
         self._rec.record("state", src=None, dst=State.IDLE.value, reason="startup")
@@ -306,7 +314,7 @@ class Controller:
             self._transition(State.IDLE, "camera unreliable")
             self._transient("camera_unreliable", "no fresh vision result while detecting")
             return
-        if result is not None and result.ok:
+        if result is not None and result.ok:  # UNUSABLE frames are simply skipped
             assessment = self._assess(result)
             target = self._confirmer.update(assessment)
             if target is not None:
@@ -325,7 +333,11 @@ class Controller:
 
     def _on_tracking(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
         assert self._target is not None
-        if self._vision_status(now) is not VisionStatus.OK:
+        status = self._vision_status(now)
+        if status is VisionStatus.UNUSABLE:
+            self._transition(State.DETECTING, "image unusable while tracking")
+            return
+        if status is not VisionStatus.OK:
             self._transition(State.COOLDOWN, "camera unreliable while tracking")
             self._transient("camera_unreliable", "vision lost while tracking")
             return
@@ -348,22 +360,37 @@ class Controller:
         # Stage 4: aim the pan-tilt at the target here (closed-loop tracking).
         if fresh is None or fresh.best_of(self._target.label) is None:
             return  # decide only on a fresh frame that shows the target
+        assert result is not None
+        if self._require_human_check and not result.human_checked:
+            self._deny("frame was not checked by the human detector")
+            return
         decision = self._policy.decide(self._target)
         if not decision.allowed:
-            if decision.reason != self._last_deny:
-                self._last_deny = decision.reason
-                self._rec.record("deterrence_denied", label=self._target.label, reason=decision.reason)
+            self._deny(decision.reason)
             return
         self._start_deterrence(decision.light_s, decision.siren_s)
+
+    def _deny(self, reason: str) -> None:
+        if reason != self._last_deny:
+            self._last_deny = reason
+            label = None if self._target is None else self._target.label
+            self._rec.record("deterrence_denied", label=label, reason=reason)
 
     def _on_deterrence(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
         assert self._target is not None
         self._session.update()
-        if self._vision_status(now) is not VisionStatus.OK:
+        status = self._vision_status(now)
+        if status is VisionStatus.UNUSABLE:
+            self._end_deterrence("image unusable")
+            return
+        if status is not VisionStatus.OK:
             self._end_deterrence("camera unreliable")
             self._transient("camera_unreliable", "vision lost during deterrence")
             return
         if result is not None and result.ok:
+            if self._require_human_check and not result.human_checked:
+                self._end_deterrence("human check missing")
+                return
             assessment = self._assess(result)
             if assessment.blocked:
                 self._end_deterrence(f"blocked: {assessment.block_reason}")
@@ -439,6 +466,8 @@ class Controller:
             if src is State.IDLE:
                 self._vision_active_since = now
                 self._last_ok_at = None
+                self._last_alive_at = None
+                self._last_rejected = ()
                 self._vision.set_active(True)
             self._detect_deadline = now + self._cfg.controller.detecting_timeout_s
             self._confirmer.reset()
@@ -478,18 +507,32 @@ class Controller:
         if key == self._last_result_key:
             return None
         self._last_result_key = key
+        # Freshness is the age of the *image*, not of the inference result.
+        if result.camera_alive:
+            self._last_alive_at = result.captured_at
         if result.ok:
-            self._last_ok_at = result.completed_at
+            self._last_ok_at = result.captured_at
+            self._last_rejected = ()
+        elif result.rejected:
+            if result.rejected != self._last_rejected:
+                self._last_rejected = result.rejected
+                self._rec.record(
+                    "vision_rejected",
+                    reasons=list(result.rejected),
+                    metrics=result.quality,
+                    state=self._state.value,
+                )
         else:
             self._rec.record("vision_error", error=result.error, state=self._state.value)
         return result
 
     def _vision_status(self, now: float) -> VisionStatus:
-        if self._last_ok_at is not None:
-            if now - self._last_ok_at <= self._cfg.vision.result_stale_s:
-                return VisionStatus.OK
-            return VisionStatus.UNRELIABLE
-        if now - self._vision_active_since <= self._cfg.vision.startup_grace_s:
+        stale = self._cfg.vision.result_stale_s
+        if self._last_ok_at is not None and now - self._last_ok_at <= stale:
+            return VisionStatus.OK
+        if self._last_alive_at is not None and now - self._last_alive_at <= stale:
+            return VisionStatus.UNUSABLE
+        if self._last_alive_at is None and now - self._vision_active_since <= self._cfg.vision.startup_grace_s:
             return VisionStatus.PENDING
         return VisionStatus.UNRELIABLE
 

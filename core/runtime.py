@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
-from config import DEFAULT_CONFIG_PATH, BeeGuardConfig
+from config import PROJECT_ROOT, BeeGuardConfig, resolve_path
 from core.controller import Controller
 from core.events import EventRecorder, JsonlRecorder
 from hardware.factory import build_hardware
 from hardware.interfaces import DEFAULT_CLOCK, Clock
-from vision.camera import FrameSource, MockFrameSource
-from vision.detector import Detector, NullDetector
+from vision.camera import (
+    FrameSource,
+    ImageFolderSource,
+    MockFrameSource,
+    Picamera2Source,
+    VideoFileSource,
+)
+from vision.detector import (
+    Detector,
+    NullDetector,
+    SafetyDetector,
+    YoloHumanDetector,
+    YoloWildlifeDetector,
+    set_inference_threads,
+)
+from vision.quality import FrameQualityChecker
 from vision.worker import VisionFeed, VisionWorker
-
-PROJECT_ROOT = DEFAULT_CONFIG_PATH.parent.parent
 
 
 class NullRecorder:
@@ -34,6 +47,62 @@ def make_recorder(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> EventRec
     return JsonlRecorder(directory, max_queue=cfg.events.max_queue, clock=clock)
 
 
+def make_source(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> FrameSource:
+    v = cfg.vision
+    if v.source == "camera":
+        c = v.camera
+        return Picamera2Source(
+            width=c.width,
+            height=c.height,
+            fps=c.fps,
+            sensor_size=(c.sensor_width, c.sensor_height),
+            capture_timeout_s=c.capture_timeout_s,
+            camera_index=c.camera_index,
+            clock=clock,
+        )
+    if v.source == "video":
+        return VideoFileSource(
+            resolve_path(v.video.path), loop=v.video.loop, realtime=v.video.realtime, clock=clock
+        )
+    if v.source == "images":
+        return ImageFolderSource(
+            resolve_path(v.images.directory),
+            loop=v.images.loop,
+            interval_s=v.images.interval_s,
+            clock=clock,
+        )
+    return MockFrameSource(frame_interval_s=0.1, clock=clock)
+
+
+def make_detector(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> Detector:
+    """Load the configured models (verifies class tables; raises DetectorError)."""
+    v = cfg.vision
+    if v.detector == "none":
+        return NullDetector()
+    set_inference_threads(v.inference_threads)
+    wildlife = YoloWildlifeDetector(v.wildlife_model, resolve_path(v.wildlife_model.path))
+    human = None
+    if v.human_model.enabled:
+        human = YoloHumanDetector(v.human_model, resolve_path(v.human_model.path))
+    if v.warmup:
+        # Before the controller starts: the first inference can take tens of
+        # seconds and would otherwise make the first real frames look stale.
+        for name, model in (("wildlife", wildlife), ("human", human)):
+            if model is not None:
+                logging.getLogger(__name__).info("%s model warm-up: %.2fs", name, model.warmup())
+    return SafetyDetector(
+        wildlife, human, mode=v.human_model.mode, gate_hold_s=v.human_model.gate_hold_s, clock=clock
+    )
+
+
+def make_quality(cfg: BeeGuardConfig) -> FrameQualityChecker | None:
+    v = cfg.vision
+    if not v.quality.enabled or v.source == "mock":
+        return None  # mock frames carry no image
+    expected = (v.camera.width, v.camera.height) if v.source == "camera" else None
+    return FrameQualityChecker(v.quality, expected)
+
+
 def make_vision(
     cfg: BeeGuardConfig,
     *,
@@ -41,11 +110,10 @@ def make_vision(
     detector: Detector | None = None,
     clock: Clock = DEFAULT_CLOCK,
 ) -> VisionFeed:
-    if cfg.vision.source != "mock":  # validated in config; camera/video in Stage 3
-        raise ValueError(f"vision source {cfg.vision.source!r} not available yet")
     return VisionWorker(
-        source or MockFrameSource(frame_interval_s=0.1, clock=clock),
-        detector or NullDetector(),
+        source if source is not None else make_source(cfg, clock),
+        detector if detector is not None else make_detector(cfg, clock),
+        quality=make_quality(cfg),
         clock=clock,
     )
 
@@ -57,11 +125,14 @@ def build_controller(
     vision: VisionFeed | None = None,
     clock: Clock = DEFAULT_CLOCK,
 ) -> Controller:
+    # Models load first: if a model file is missing or its classes do not
+    # match, nothing has claimed any GPIO pin yet.
+    feed = vision if vision is not None else make_vision(cfg, clock=clock)
     hardware = build_hardware(cfg, clock=clock)
     return Controller(
         cfg,
         hardware,
-        vision if vision is not None else make_vision(cfg, clock=clock),
+        feed,
         recorder if recorder is not None else make_recorder(cfg, clock),
         clock=clock,
     )

@@ -16,7 +16,8 @@ from typing import Protocol
 from hardware.interfaces import DEFAULT_CLOCK, Clock, HealthStatus
 from vision.camera import FrameSource
 from vision.detector import Detector
-from vision.types import VisionResult
+from vision.quality import FrameQualityChecker
+from vision.types import DetectorOutput, VisionResult
 
 log = logging.getLogger(__name__)
 
@@ -43,10 +44,12 @@ class VisionWorker:
         *,
         idle_wait_s: float = 0.05,
         error_backoff_s: float = 0.2,
+        quality: FrameQualityChecker | None = None,
         clock: Clock = DEFAULT_CLOCK,
     ) -> None:
         self._source = source
         self._detector = detector
+        self._quality = quality
         self._idle_wait_s = idle_wait_s
         self._error_backoff_s = error_backoff_s
         self._clock = clock
@@ -58,6 +61,7 @@ class VisionWorker:
         self._source_open = False
         self._epoch = 0  # incremented on every activation
         self.frames_processed = 0
+        self.frames_rejected = 0
         self.errors = 0
 
     # ---- controller-facing API (never blocks) -----------------------------
@@ -91,6 +95,7 @@ class VisionWorker:
         details: dict[str, object] = {
             "active": self._active.is_set(),
             "frames": self.frames_processed,
+            "rejected": self.frames_rejected,
             "errors": self.errors,
         }
         if not self.is_alive:
@@ -127,15 +132,36 @@ class VisionWorker:
                 self._source.open()
                 self._source_open = True
             frame = self._source.read()
-            detections = tuple(self._detector.detect(frame))
-            result = VisionResult(
-                frame_id=frame.frame_id,
-                captured_at=frame.captured_at,
-                completed_at=self._clock(),
-                ok=True,
-                detections=detections,
-            )
-            self.frames_processed += 1
+            report = None
+            if self._quality is not None:
+                report = self._quality.check(frame.data, self._clock() - frame.captured_at)
+            if report is not None and not report.ok:
+                self.frames_rejected += 1
+                result = VisionResult(
+                    frame_id=frame.frame_id,
+                    captured_at=frame.captured_at,
+                    completed_at=self._clock(),
+                    ok=False,
+                    rejected=report.reasons,
+                    wall_time=frame.wall_time,
+                    quality=report.metrics,
+                )
+            else:
+                out = self._detector.detect(frame)
+                if not isinstance(out, DetectorOutput):
+                    out = DetectorOutput(tuple(out))
+                result = VisionResult(
+                    frame_id=frame.frame_id,
+                    captured_at=frame.captured_at,
+                    completed_at=self._clock(),
+                    ok=True,
+                    detections=out.detections,
+                    human_checked=out.human_checked,
+                    wall_time=frame.wall_time,
+                    timings=out.timings,
+                    quality={} if report is None else report.metrics,
+                )
+                self.frames_processed += 1
         except Exception as exc:  # camera / model failures must not kill the worker
             self.errors += 1
             log.warning("vision step failed: %s", exc)

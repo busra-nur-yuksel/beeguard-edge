@@ -35,13 +35,14 @@ Röle mantığı: HIGH = OFF, LOW = ON. Başlangıçta, hata halinde ve kapanı�
 - Servolar 90 derece merkezlendi; 75–105 derece aralığı yüksüz denendi. Bu aralık yüklü mekanizma için güvenlik garantisi değildir.
 - Kamera sensörü algılanıyor ancak frame start timeout nedeniyle görüntü alınamıyor. Kamera adaptörü, kayıtlı video ve mock kaynakları ile geliştirme devam etmeli.
 - Projektör mekanik montajı, yüklü servo testi, kablo sabitleme, bütünleşik güç/işlev testi bekliyor.
-- Aşama 1 (donanım katmanı) ve Aşama 2 (controller, durum makinesi, politika, olay kaydı) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı.
+- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı) ve Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
+- YOLO modelleri Windows'ta gerçek çıkarımla çalıştırıldı (entegrasyon). Veri seti görüntüleri üzerindeki ölçümler saha doğrulaması değildir; görüntülerin eğitimde kullanılıp kullanılmadığı bilinmiyor.
 - Fiziksel test sonucu olmadan PASS yazma. Donanım arızasını yazılımla gizleme.
 
 ## 4. Mevcut geliştirme ortamı
 **Karar (18 Aralık 2026):** Raspberry Pi bilinçli olarak kapalı ve donanımlar bağlı değil. Bütün yazılım geliştirme aşamaları Windows üzerinde mock backend ve simülasyon testleriyle tamamlanacak; Pi'ye bağlanmaya çalışılmaz. Gerçek donanım testleri, kalibrasyon ve Pi üzerindeki performans ölçümleri yazılım geliştirme bittikten sonra kullanıcı gözetiminde yapılacak. Pi erişilebilir olduğunda salt okunur ortam incelemesi ve `~/beeguard-env` içine pytest kurulumu onaylıdır.
 
-Kod Windows proje dizininde (`E:eeguard_donanim_yazilimi`) geliştirilir ve mock backend'lerle test edilir; hedef çalışma ortamı Raspberry Pi 4'tür. Yerel git deposu kullanılır; kullanıcı onayı olmadan GitHub'a/uzak depoya yükleme yapılmaz. Onaylı kütüphaneler: gpiozero, lgpio, adafruit-circuitpython-servokit, pytest; yapılandırma TOML (`configs/default.toml`, Python 3.11+ `tomllib`).
+Kod Windows proje dizininde (`E:\beeguard_donanim_yazilimi`) geliştirilir ve mock backend'lerle test edilir; hedef çalışma ortamı Raspberry Pi 4'tür. Yerel git deposu kullanılır; kullanıcı onayı olmadan GitHub'a/uzak depoya yükleme yapılmaz. Onaylı kütüphaneler: gpiozero, lgpio, adafruit-circuitpython-servokit, pytest; yapılandırma TOML (`configs/default.toml`, Python 3.11+ `tomllib`).
 
 SSH: `ssh busra@BeeGuard.local` (yerel ağda erişim doğrulanmalı). Pi üzerinde yalnızca salt okunur ortam incelemesine izin var; GPIO çıkışı değiştirme, servo hareketi, röle tetikleme ve sistem yapılandırması değişikliği kullanıcının açık onayını gerektirir. Bağlantı kurulamazsa geliştirme mock ile sürer.
 Sanal ortam: `source ~/beeguard-env/bin/activate`.
@@ -87,6 +88,13 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
 - Servo kapanış davranışı (`hold`/`release`) yapılandırılabilir; fiziksel testlerden sonra kesinleştirilecek.
 - Geçici hatalarda sınırlı otomatik toparlanma, kritik hatalarda manuel müdahale (röle fault'u yalnızca açık `reset_fault()` ile temizlenir).
 - Mevcut prototipte tek tip siren ve aç/kapa kontrollü projektör kullanılır.
+- Aşama 3 kararları (18 Aralık 2026):
+  - Yaban hayatı modeli: YOLO11n, `models/beeguard_yolo11n_wildlife_best.pt` (orijinali `E:\bear_project1\beeguard_yolo11n_wildlife_best.pt`, değiştirilmez). Metadata'dan doğrulanan sınıflar: 0 Badger, 1 Bear, 2 Boar, 3 Hedgehog, 4 Marten → BeeGuard etiketleri badger, bear, wild_boar, hedgehog, marten. Modelde insan sınıfı yok. Dedektör sınıf tablosu birebir eşleşmezse başlamaz.
+  - Beş türün tamamı caydırma hedefidir (kullanıcı kararı). İleride caydırılması yasak bir tür tanımlanırsa (`allowed = false`) varlığında caydırma engellenir.
+  - İnsan güvenlik dedektörü: standart COCO YOLO11n (`models/yolo11n.pt`, yalnızca `person`). İnsan modeli yapılandırılmışsa veya gerçek çıkışlar kullanılıyorsa, insan kontrolünden geçmemiş karede caydırma yapılmaz; `human_detection_validated = false` iken gerçek donanımda caydırma reddedilir.
+  - Kalite kapısı: geçersiz, bayat, karanlık, aşırı parlak, düz ve bulanık kareler reddedilir. Kamera çalışıp görüntü kullanılamıyorsa (UNUSABLE) caydırma yapılmaz ama bu kamera arızası sayılmaz. Görüntü tazeliği yakalanma anına göre ölçülür.
+  - Yapılandırma katmanlı: `configs/default.toml` + overlay'ler (`configs/wildlife.toml`, yerel dosyalar). Model ağırlıkları Git'e girmez.
+  - FAULT'tan çıkış şimdilik programı yeniden başlatmakla yapılır.
 - Aşama 2 kararları: caydırma `deterrence.enabled` ile ayrıca açılır (varsayılan kapalı); varsayılan config'te tür tanımı yoktur (model sınıfları Aşama 3'te gelecek). Gerçek çıkışlarda caydırma; donanım/politika parametreleri, insan algılama ve hedefe yönelme kalibrasyonu (Aşama 4) doğrulanmadan reddedilir. Bilinmeyen sınıf ve `allowed = false` türler `unknown_block_confidence` üstünde caydırmayı engeller (ışın içindeki hedef dışı hayvanları korumak için). Caydırma kapalıyken (`enabled = false`) politika doğrulaması gerekmez; sistem yalnızca izler.
 
 ## 7. Önerilen depo mimarisi
@@ -137,6 +145,7 @@ Testler: active-low dönüşümü, açılış/kapanış OFF, hata/timeout OFF, i
 - Basit, modüler, type hint içeren ve test edilebilir Python yaz. Gereksiz framework ve bağımlılık ekleme.
 - Gerçek GPIO, röle, servo, siren ve projektör testlerini kullanıcı hazır olduğunu söylemeden çalıştırma. SSH erişimi veya fiziksel donanım varmış gibi davranma.
 - sudo, sistem paketleri, servis kurulumu, reboot, silme ve uzak makinede değişiklikler için önceden onay al. Otomatik başlangıç servisini güvenlik testlerinden önce etkinleştirme.
+- Git commit mesajlarına Claude, Claude Code veya Anthropic adına co-author satırı, imza ya da tanıtım metni ekleme; yalnızca kullanıcının yapılandırılmış Git kimliğini kullan.
 - Mevcut değişiklikleri koru; izinsiz git reset/force push yapma. Gizli anahtarları, kişisel verileri, ham kayıtları ve büyük model dosyalarını depoya ekleme.
 - Her aşama sonunda değişen dosyaları, mimari kararları, test komutlarını, gerçek sonuçları, açık riskleri ve sonraki adımı bildir. README ve bağımlılık listesini güncel tut.
 - Bu dosyada öneri olarak belirtilen mimari kararlar kullanıcı onayıyla değişebilir. Donanım doğrulaması ve yeni kararlar geldikçe bu dosyayı kullanıcıyla birlikte güncelle.

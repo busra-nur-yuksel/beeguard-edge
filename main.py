@@ -4,7 +4,9 @@
     python main.py --duration 10        # run for 10 s, then shut down safely
     python main.py --check              # Stage 1 hardware self-check only
     python main.py --check --no-home    # self-check without commanding the servos
-    python main.py --config my.toml     # custom config
+    python main.py --config my.toml     # overlay on configs/default.toml (repeatable)
+    python main.py --config configs/wildlife.toml --source video --video clip.mp4
+    python main.py --config configs/wildlife.toml --source images --images path/to/dir
 
 Ctrl+C / SIGTERM: the control loop stops and the system shuts down safely
 (outputs OFF first).
@@ -18,12 +20,14 @@ import signal
 import sys
 from collections.abc import Callable
 from types import FrameType
+from typing import Any
 
 from config import BeeGuardConfig, ConfigError, load_config
-from core.controller import State, StartupError
+from core.controller import StartupError
 from core.runtime import build_controller
 from hardware.factory import build_hardware
 from hardware.interfaces import HardwareError
+from vision.detector import DetectorError
 
 log = logging.getLogger("beeguard")
 
@@ -62,7 +66,11 @@ def run_self_check(cfg: BeeGuardConfig, home: bool) -> int:
 
 
 def run_controller(cfg: BeeGuardConfig, duration_s: float | None) -> int:
-    controller = build_controller(cfg)
+    try:
+        controller = build_controller(cfg)
+    except (DetectorError, HardwareError) as exc:
+        log.error("cannot build the system: %s", exc)
+        return 1
     install_signal_handlers(controller.request_stop)
     try:
         controller.run(max_duration_s=duration_s)
@@ -75,14 +83,31 @@ def run_controller(cfg: BeeGuardConfig, duration_s: float | None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BeeGuard controller")
-    parser.add_argument("--config", help="path to a TOML config (default: configs/default.toml)")
+    parser.add_argument(
+        "--config", action="append", default=[],
+        help="TOML overlay on configs/default.toml (repeatable, applied in order)",
+    )
+    parser.add_argument("--source", choices=("mock", "camera", "video", "images"),
+                        help="override vision.source")
+    parser.add_argument("--video", help="video file for --source video")
+    parser.add_argument("--images", help="image folder for --source images")
     parser.add_argument("--check", action="store_true", help="hardware self-check only")
     parser.add_argument("--no-home", action="store_true", help="self-check without servo commands")
     parser.add_argument("--duration", type=float, help="stop after this many seconds")
     args = parser.parse_args(argv)
 
+    overrides: dict[str, Any] = {}
+    vision: dict[str, Any] = {}
+    if args.source:
+        vision["source"] = args.source
+    if args.video:
+        vision["video"] = {"path": args.video}
+    if args.images:
+        vision["images"] = {"directory": args.images}
+    if vision:
+        overrides["vision"] = vision
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(*args.config, overrides=overrides)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
@@ -91,9 +116,9 @@ def main(argv: list[str] | None = None) -> int:
         level=cfg.system.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     log.info(
-        "config %s: mode=%s dry_run=%s profile=%s deterrence=%s",
+        "config %s: mode=%s dry_run=%s profile=%s deterrence=%s source=%s detector=%s",
         cfg.source, cfg.system.mode, cfg.system.dry_run, cfg.system.profile,
-        cfg.deterrence.enabled,
+        cfg.deterrence.enabled, cfg.vision.source, cfg.vision.detector,
     )
     if args.check:
         return run_self_check(cfg, home=not args.no_home)

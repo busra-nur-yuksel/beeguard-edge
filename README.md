@@ -2,7 +2,12 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 2 tamamlandı (merkezi controller, durum makinesi, güvenlik politikası).** Yazılım yalnızca Windows üzerinde mock backend'ler ve simülasyonla test edildi. Raspberry Pi üzerinde henüz çalıştırılmadı. Hiçbir fiziksel güvenlik parametresi doğrulanmış değildir. Kamera, YOLO ve hedefe yönelme (Aşama 3–4) henüz yok.
+> **Durum: Aşama 3 tamamlandı (kamera/video kaynakları, kalite kapısı, YOLO11n yaban hayatı modeli, COCO insan güvenlik dedektörü, ölçüm araçları).**
+>
+> - Yazılım yalnızca Windows üzerinde mock backend'ler, simülasyon ve gerçek model çıkarımıyla test edildi.
+> - Raspberry Pi üzerinde henüz çalıştırılmadı; Picamera2 entegrasyonu yalnızca sahte kütüphaneyle test edildi.
+> - Hiçbir fiziksel güvenlik parametresi ve hiçbir algılama başarısı saha koşullarında doğrulanmış değildir.
+> - Hedefe yönelme (Aşama 4) henüz yok.
 
 ## Klasör yapısı
 
@@ -27,10 +32,16 @@ core/
   events.py             JSON Lines olay kaydı (bloklamayan yazıcı thread'i)
   runtime.py            Config → donanım + vision + kayıt + controller
 vision/
-  types.py              Detection, Frame, VisionResult
-  camera.py             FrameSource sözleşmesi, MockFrameSource
-  detector.py           Detector sözleşmesi, NullDetector, ScriptedDetector
-  worker.py             Arka plan yakalama/çıkarım thread'i (controller'ı bloklamaz)
+  types.py              Detection, Frame, DetectorOutput, VisionResult
+  camera.py             FrameSource: Mock, VideoFile, ImageFolder, Picamera2 (IMX219 NoIR)
+  quality.py            Kalite kapısı: geçersiz/bayat/karanlık/parlak/düz/bulanık
+  detector.py           YOLO yaban hayatı + COCO insan dedektörü, SafetyDetector
+  worker.py             Arka plan yakalama/kalite/çıkarım thread'i (controller'ı bloklamaz)
+tools/
+  benchmark.py          Performans ölçümü (Pi 4 için): gecikme, FPS, CPU, RAM, sıcaklık
+  evaluate.py           YOLO formatlı klasörde çevrimdışı algılama kontrolü
+  sysmon.py             Sistem kaynak örnekleyici
+configs/wildlife.toml   Model, sınıf eşleme ve tür politikaları overlay'i
 tests/                  Donanımsız unit, controller ve gerçek zamanlı entegrasyon testleri
 tests/physical/         Opt-in fiziksel testler (--run-physical)
 models/, logs/          Depoya eklenmez (.gitignore)
@@ -45,7 +56,20 @@ pip install -r requirements-dev.txt
 python -m pytest
 python main.py --duration 10   # controller'ı 10 sn çalıştır (mock + dry-run)
 python main.py --check         # yalnızca donanım öz-denetimi
+
+# Gerçek modellerle (models/ içinde ağırlıklar gerekli, Git'te yoktur):
+python main.py --config configs/wildlife.toml --source video --video klip.mp4
+python main.py --config configs/wildlife.toml --source images --images klasor/
 ```
+
+Her `--config` dosyası `configs/default.toml` üzerine sırayla uygulanan bir overlay'dir. Bu yüzden yerel bir dosyaya yalnızca değiştirilmesi gereken değerleri yazmak yeterlidir.
+
+**Model dosyaları** (`models/`, Git'e eklenmez):
+
+| Dosya | Kaynak | SHA-256 |
+|---|---|---|
+| `beeguard_yolo11n_wildlife_best.pt` | `E:\bear_project1\` dizinindeki dosyanın kopyası | `b59c9646…dcdeff58a` |
+| `yolo11n.pt` | Ultralytics resmi COCO ağırlıkları (v8.4.0) | `0ebbc80d…e6417644ee1` |
 
 Ctrl+C veya SIGTERM yalnızca bir durdurma bayrağı kurar. Döngü biter ve sistem güvenli şekilde kapanır: önce röleler kapanır, sonra servolar, PIR ve vision durdurulur.
 
@@ -120,6 +144,53 @@ Caydırma sırasında insan, bilinmeyen sınıf veya korunan tür görülürse, 
 
 **Olay kaydı:** `logs/events-YYYYMMDD.jsonl` dosyasına yazılır. Kaydedilen olay türleri: `startup`, `state`, `motion`, `target_confirmed`, `deterrence_blocked`, `deterrence_denied`, `deterrence_started`, `deterrence_stopped`, `target_lost`, `vision_error`, `transient_error`, `critical_fault`, `fault_reset`, `shutdown`. Görüntü kaydedilmez; insan görüntülerinin kaydı varsayılan olarak kapalıdır ve henüz uygulanmamıştır.
 
+## Görüntü işleme (Aşama 3)
+
+**Kaynaklar:** `mock`, `video`, `images` ve `camera` (Picamera2). Kamera kaynağı yalnızca `system.mode = "real"` iken seçilebilir.
+
+- Kamera IMX219'un tam görüş alanlı 1640×1232 sensör modunu kullanır; ISP görüntüyü 820×616'ya ölçekler, varsayılan 10 FPS.
+- Her yakalama bir zaman aşımıyla yapılır. "frame start timeout" gibi bir sorun worker'ı kilitlemez, hata sonucuna dönüşür.
+- Bütün kaynaklar BGR uint8 kare üretir.
+
+**Kalite kapısı** (`[vision.quality]`, eşikler yer tutucudur):
+
+- Reddedilen durumlar: geçersiz kare, bayat kare (`max_frame_age_s`), karanlık, aşırı parlak, düz (örneğin kapalı lens) ve bulanık (Laplacian varyansı).
+- Reddedilen karede dedektör hiç çalışmaz.
+- Controller bu durumu kamera arızasından ayırır:
+  - **UNUSABLE** (kamera çalışıyor, görüntü kullanılamıyor): caydırma yapılmaz ve hata sayılmaz. Örneğin geceleri karanlık kareler sistemi FAULT'a düşürmez.
+  - **UNRELIABLE** (hiç taze kare yok): geçici hata sayılır.
+- Tazelik çıkarımın bittiği ana göre değil, **görüntünün yakalandığı ana göre** ölçülür. Yavaş bir çıkarım eski bir görüntüyü taze gösteremez.
+
+**Modeller** (`configs/wildlife.toml`):
+
+- **Yaban hayatı modeli (YOLO11n, 5 sınıf).** Metadata'dan doğrulanan sınıflar:
+
+  | ID | Modeldeki isim | BeeGuard etiketi |
+  |---|---|---|
+  | 0 | `Badger` | `badger` |
+  | 1 | `Bear` | `bear` |
+  | 2 | `Boar` | `wild_boar` |
+  | 3 | `Hedgehog` | `hedgehog` |
+  | 4 | `Marten` | `marten` |
+
+  Model dosyası bu tabloyla birebir eşleşmezse dedektör başlamaz.
+- **İnsan güvenlik dedektörü (COCO YOLO11n, yalnızca `person`).** Yaban hayatı modelinde insan sınıfı olmadığı için gerekli.
+  - `mode = "always"`: her karede çalışır.
+  - `mode = "gated"`: yalnızca yaban hayatı modeli bir şey gördüğünde ve sonrasındaki `gate_hold_s` süresince çalışır. Mantığı şu: hayvan yoksa caydırılacak bir şey de yoktur.
+  - Her sonuç `human_checked` bilgisini taşır. İnsan modeli yapılandırılmışsa veya gerçek çıkışlar kullanılıyorsa, kontrol edilmemiş karede caydırma yapılmaz. Caydırma sırasında kontrol edilmemiş bir kare gelirse caydırma durdurulur.
+- **Sınırlar ve ısınma.** Bir türün `min_confidence` eşiği, modelin ön filtre eşiği `conf` değerinden düşük olamaz. Modeller başlangıçta, controller çalışmaya başlamadan önce bir kez ısıtılır (`vision.warmup`), çünkü ilk çıkarım çok yavaştır. `vision.inference_threads` ile torch thread sayısı sınırlanabilir; Pi 4 için 3 thread önerilir, böylece kontrol döngüsüne bir çekirdek kalır.
+
+**Ölçüm araçları** (`tools/`, GPIO'ya dokunmaz):
+
+```bash
+python -m tools.benchmark --config configs/wildlife.toml --images DIR --frames 50 --threads 3
+python -m tools.benchmark --config configs/wildlife.toml --video klip.mp4 --imgsz 320
+python -m tools.evaluate  --config configs/wildlife.toml --dataset DIR/test --class-map 0=bear,1=person
+```
+
+- `benchmark` şunları ölçer: kare çözme, kalite kapısı, yaban hayatı modeli, insan modeli ve ikisinin birlikte gecikmesi (p50/p95/max), FPS, süreç ve sistem CPU kullanımı, RSS bellek, SoC sıcaklığı ve `vcgencmd get_throttled` bayrakları. Rapor `logs/benchmarks/` altına JSON olarak yazılır.
+- `evaluate` bir saha doğrulaması **değildir**: kullanılan görüntüler eğitim verisiyle örtüşüyor olabilir.
+
 ## Güvenlik mekanizmaları (yazılım)
 
 - **Röle (tek sahip: `RelayBoard`)**
@@ -162,6 +233,8 @@ Caydırma sırasında insan, bilinmeyen sınıf veya korunan tür görülürse, 
 ```bash
 python -m pytest tests/physical --run-physical -s
 ```
+
+Gerçek model testleri (`-m model`) model dosyaları ve Ultralytics kuruluysa otomatik olarak çalışır, yoksa atlanır. Yalnızca model gerektirmeyen testleri çalıştırmak için: `python -m pytest -m "not model"`.
 
 Şu anda yalnızca **salt okunur** bir PIR testi var (GPIO27 okunur, hiçbir çıkış sürülmez). Fiziksel testleri yalnızca Pi üzerinde ve kullanıcı gözetiminde çalıştırın.
 

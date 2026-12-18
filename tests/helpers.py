@@ -77,14 +77,33 @@ class FakeVision:
     def stop(self) -> None:
         self.stopped = True
 
-    def push(self, *detections: Detection, ok: bool = True) -> None:
-        """Publish one result now (ignored while inactive, like the real worker)."""
+    def push(
+        self,
+        *detections: Detection,
+        ok: bool = True,
+        rejected: tuple[str, ...] = (),
+        human_checked: bool = False,
+        age_s: float = 0.0,
+    ) -> None:
+        """Publish one result now (ignored while inactive, like the real worker).
+
+        ``rejected`` simulates a quality-gate rejection (camera alive, image
+        unusable); ``age_s`` makes the image older than its completion time.
+        """
         if not self.active:
             return
         self._next_id += 1
         now = self._clock()
+        error = None if ok or rejected else "sim error"
         self._latest = VisionResult(
-            self._next_id, now, now, ok, tuple(detections) if ok else (), None if ok else "sim error"
+            self._next_id,
+            now - age_s,
+            now,
+            ok,
+            tuple(detections) if ok else (),
+            error,
+            rejected=() if ok else rejected,
+            human_checked=human_checked,
         )
 
 

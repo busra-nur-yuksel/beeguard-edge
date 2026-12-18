@@ -1,8 +1,19 @@
-# Runtime dependencies on the Raspberry Pi (target).
-# On Raspberry Pi OS, gpiozero and lgpio normally come from apt
-# (python3-gpiozero, python3-lgpio) and are visible in the venv created with
-# --system-site-packages. Do not force-install them into system Python.
-# The markers keep `pip install -r requirements.txt` a no-op on Windows.
+# Runtime dependencies.
+#
+# Hardware (Raspberry Pi only). On Raspberry Pi OS gpiozero and lgpio normally
+# come from apt (python3-gpiozero, python3-lgpio) and are visible in the venv
+# created with --system-site-packages. Do not force-install into system Python.
 gpiozero>=2.0; sys_platform == "linux"
 lgpio>=0.2; sys_platform == "linux"
 adafruit-circuitpython-servokit>=1.3; sys_platform == "linux"
+
+# Vision (Stage 3). Ultralytics pulls torch (CPU), OpenCV and numpy.
+# Developed/tested with ultralytics 8.4.220, torch 2.15 (CPU), OpenCV 5.1, numpy 2.5 on Windows.
+ultralytics>=8.3.0
+psutil>=5.9   # benchmark CPU/RAM metrics (optional at runtime)
+
+# Camera (Pi only): Picamera2 is NOT installed with pip. Use apt:
+#   sudo apt install python3-picamera2
+# RISK (to verify on the Pi): apt's picamera2/simplejpeg are built against the
+# system numpy 1.x; a pip-installed numpy 2.x inside the venv can break them.
+# If that happens, pin numpy<2 in the venv.

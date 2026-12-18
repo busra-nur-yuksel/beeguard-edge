@@ -78,3 +78,54 @@ min_pulse_us = 750
 max_pulse_us = 2250
 actuation_range_deg = 180.0
 validated = false
+
+# ---------------------------------------------------------------------------
+# Stage 2: controller, vision feed, deterrence policy, event log
+# ---------------------------------------------------------------------------
+
+[controller]
+loop_period_s = 0.05         # control loop tick (also sends the relay heartbeat)
+detecting_timeout_s = 15.0   # PIR wake-up without a confirmed target -> IDLE
+max_tracking_s = 60.0        # confirmed target but no deterrence -> COOLDOWN
+target_lost_s = 1.5          # no qualifying detection this long -> target lost
+cooldown_s = 30.0            # PLACEHOLDER (animal welfare / bee stress not assessed)
+max_transient_errors = 5     # more than this within the window -> FAULT (manual reset)
+transient_window_s = 60.0
+
+[vision]
+source = "mock"              # Stage 2: mock only; "camera" / "video" in Stage 3
+result_stale_s = 1.0         # newest result older than this -> camera unreliable
+startup_grace_s = 3.0        # time allowed for the first result after activation
+confirm_frames = 3           # consecutive qualifying results before TRACKING (>= 2)
+max_missed_frames = 2        # misses tolerated while confirming
+human_labels = ["person"]    # model class names treated as human (model not provided yet)
+human_min_confidence = 0.25  # humans block deterrence already at low confidence
+unknown_block_confidence = 0.25  # unmapped labels at/above this block deterrence
+human_detection_validated = false  # must be true before deterrence on real hardware
+
+[deterrence]
+enabled = false              # explicit opt-in; independent of system.dry_run
+max_session_s = 15.0         # hard cap of one deterrence session
+max_activations_per_hour = 6 # PLACEHOLDER anti-habituation / welfare cap
+
+# Per-species policies, keyed by the model class name. The custom model and
+# its 5 class names arrive in Stage 3, so no species is defined by default
+# (= no deterrence possible). Example:
+#
+# [deterrence.species.wild_boar]
+# allowed = true
+# min_confidence = 0.6
+# light_s = 5.0              # 0 = no light
+# siren_s = 3.0              # 0 = no siren
+# priority = 2               # higher wins when several species are visible
+# validated = false          # true only after field approval
+#
+# A species with allowed = false is never targeted and, while visible,
+# blocks deterrence (protects non-target animals in the beam).
+
+[events]
+enabled = true
+directory = "logs"           # JSON Lines, one file per day; never committed
+max_queue = 1000             # events dropped (and counted) if the writer falls behind
+store_images = false         # not implemented; no images are stored
+store_human_images = false   # human images are never stored by default

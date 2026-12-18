@@ -1,0 +1,139 @@
+# BeeGuard — Project Instructions
+
+## 1. Proje amacı ve çalışma kapsamı
+BeeGuard, arı kovanlarına yaklaşan tehditleri kamera ve yapay zekâ ile algılayan, pan-tilt mekanizmasıyla yönelen ve ışık/ses ile caydıran Raspberry Pi tabanlı bir sistemdir. Arılara, insanlara ve yaban hayvanlarına zarar vermemek temel gereksinimdir. Proje yürütücüsü donanım ve yazılımı tek başına geliştirmektedir.
+
+Bu aşamada hedef, mevcut prototipin donanım kontrol yazılımını ve bütünleşik çalışma mimarisini geliştirmektir. Nihai donanımın çalışır durumda olacağı varsayımıyla tasarla; fiziksel testlerin tamamlandığını varsayma. Gelecekteki saha özelliklerini mevcut prototip gereksinimleriyle karıştırma.
+
+## 2. Donanım ve kesin bağlantılar
+| Bileşen | Bağlantı / özellik |
+|---|---|
+| Raspberry Pi 4 | Raspberry Pi OS, ayrı adaptör, Python 3 |
+| HC-SR505 PIR | OUT: BCM GPIO27 (fiziksel pin 13), VCC: 5 V pin 4, GND: pin 14 |
+| İki kanallı 5 V röle | IN1: BCM GPIO17 (pin 11), IN2: BCM GPIO22 (pin 15); Active LOW |
+| Röle beslemesi | VCC: 3.3 V pin 1, JD-VCC: 5 V pin 2, GND: pin 6; JD-VCC/VCC jumper çıkarılmış |
+| Projektör | Helios Opto HS 3827, 50 W, 12–24 V, IP66; yaklaşık 1 kg; röle kanal 1 COM/NO |
+| Siren | 12 V aktif siren, röle kanal 2 COM/NO; ses dosyası veya amplifikatör gerekmez |
+| Servo sürücü | Waveshare PCA9685 Servo Driver HAT, I2C bus 1, adres 0x40; 0x70 de taramada görüldü |
+| Pan servo | MG996R, PCA9685 kanal 0, turuncu sinyal kablosu |
+| Tilt servo | MG996R, PCA9685 kanal 1, turuncu sinyal kablosu |
+| Akü | 12 V, ölçülen 12.77 V |
+| Buck converter | XL4015, aküden 6 V servo beslemesi; ölçülen 6.02 V |
+| Kamera | Raspberry Pi Camera Module 2 NoIR (IMX219), CSI, libcamera/Picamera2 hedefi |
+
+Kamera, projektör ve 12 V siren aynı hareketli platform üzerindedir ve pan-tilt ile birlikte hareket eder.
+
+Servo kırmızı kabloları buck OUT+, kahverengi kabloları OUT−, OUT− ayrıca PCA9685 GND pinine bağlıdır. HAT yeşil VIN/GND klemensi boş kalır. Raspberry Pi, projektör ve siren buck üzerinden beslenmez. Projektör ve siren aküden uygun sigorta üzerinden röle COM/NO ile beslenir. NC kullanılmaz. GPIO numaralandırması BCM'dir.
+
+Röle mantığı: HIGH = OFF, LOW = ON. Başlangıçta, hata halinde ve kapanışta iki çıkış OFF olmalıdır. Yazılım tek başına boot, güç kaybı veya donanım arızasında güvenli durumu garanti edemez; fiziksel fail-safe ve uygun sigorta ayrıca doğrulanmalıdır. Röleyle PWM/dimming yapma. Siren akımı, projektör kalkış akımı ve sigorta/temas kapasitesi henüz doğrulanmış kabul edilmez.
+
+## 3. Mevcut test durumu (18 Aralık 2026)
+- PIR lo/hi geçişi doğrulandı.
+- GPIO17 röle ve projektör açma/kapatma testi başarılı.
+- GPIO22 siren fiziksel testi kullanıcı tarafından başarıyla tamamlandı.
+- PCA9685 I2C algılandı; iki servo ayrı ayrı ve birlikte yüksüz çalıştı.
+- Servolar 90 derece merkezlendi; 75–105 derece aralığı yüksüz denendi. Bu aralık yüklü mekanizma için güvenlik garantisi değildir.
+- Kamera sensörü algılanıyor ancak frame start timeout nedeniyle görüntü alınamıyor. Kamera adaptörü, kayıtlı video ve mock kaynakları ile geliştirme devam etmeli.
+- Projektör mekanik montajı, yüklü servo testi, kablo sabitleme, bütünleşik güç/işlev testi bekliyor.
+- Aşama 1 yazılımı yalnızca Windows'ta mock backend'lerle test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı (18 Aralık 2026'da `BeeGuard.local` çözümlenemedi).
+- Fiziksel test sonucu olmadan PASS yazma. Donanım arızasını yazılımla gizleme.
+
+## 4. Mevcut geliştirme ortamı
+Kod Windows proje dizininde (`E:eeguard_donanim_yazilimi`) geliştirilir ve mock backend'lerle test edilir; hedef çalışma ortamı Raspberry Pi 4'tür. Yerel git deposu kullanılır; kullanıcı onayı olmadan GitHub'a/uzak depoya yükleme yapılmaz. Onaylı kütüphaneler: gpiozero, lgpio, adafruit-circuitpython-servokit, pytest; yapılandırma TOML (`configs/default.toml`, Python 3.11+ `tomllib`).
+
+SSH: `ssh busra@BeeGuard.local` (yerel ağda erişim doğrulanmalı). Pi üzerinde yalnızca salt okunur ortam incelemesine izin var; GPIO çıkışı değiştirme, servo hareketi, röle tetikleme ve sistem yapılandırması değişikliği kullanıcının açık onayını gerektirir. Bağlantı kurulamazsa geliştirme mock ile sürer.
+Sanal ortam: `source ~/beeguard-env/bin/activate`.
+Ortam `python3 -m venv --system-site-packages ~/beeguard-env` ile oluşturuldu. `adafruit-circuitpython-servokit` kuruldu ve import doğrulandı. Python sürümünü ve mevcut bağımlılıkları önce incele. Raspberry Pi OS sürümü, kamera API uyumluluğu ve GPIO kütüphanesini kontrol et; sistem Python'una zorla pip kurma.
+
+Bilinen manuel testler (otomatik çalıştırma; yalnızca kullanıcı fiziksel test için hazır olduğunda):
+```bash
+pinctrl get 27
+pinctrl set 17 op dh && pinctrl set 22 op dh
+# Aktif test: projektör ve siren açılır
+pinctrl set 17 op dl && pinctrl set 22 op dl
+# Test sonrası mutlaka kapat
+pinctrl set 17 op dh && pinctrl set 22 op dh
+```
+ServoKit(channels=16), servo[0] pan, servo[1] tilt. Manuel testte 75, 105, 90 derece kullanıldı. Fiziksel testlerde başlangıçta projektör/siren devre dışı, hareket alanı boş ve kullanıcı gözetimi olmalı.
+
+## 5. Hedef çalışma akışı
+1. Güvenli başlangıç ve donanım sağlık kontrolü; röleler kapalı.
+2. PIR ile hareket olayı al; kamera görüntüsünü değerlendir.
+3. YOLO ile tehdit sınıflandırması, güven skoru ve bounding box üret.
+4. Hedef doğrulama ve önceliklendirme; tek kareye dayanarak caydırma başlatma.
+5. Kamera koordinatlarını kalibre edilmiş pan/tilt kontrolüne dönüştür. Kamera montajı, görüş alanı, eksen yönleri ve projektör hizası ölçülmeden kesin dönüşüm varsayma.
+6. Güvenli hedef ve geçerli politika varsa sınırlı süreli caydırma uygula; hedef kaybı, hata, timeout veya insan algısında çıkışları kapat.
+7. Cooldown, olay kaydı, izleme ve bekleme durumuna dönüş.
+
+Önerilen durum makinesi: IDLE, DETECTING, TRACKING, DETERRENCE, COOLDOWN, FAULT, SHUTDOWN. Geçişler test edilebilir ve açık olmalı. PIR tek başına siren/ışık tetiklemez. Kamera yoksa gerçek caydırma devre dışı; mock testleri fiziksel çıkışları varsayılan olarak çalıştırmaz.
+
+## 6. Algılama ve caydırma gereksinimleri
+Kullanıcının özel YOLO modeli hedeflenen 5 hayvan sınıfı için eğitilmiştir; yeniden eğitim yapılmayacaktır. Model dosyası ve sınıf isimleri entegrasyon aşamasında (Aşama 3) sağlanacaktır; o zamana kadar sınıf eşlemesi yapılandırılabilir kalır. Pi 4 üzerinde performans ölçmeden FPS veya model boyutu garantileme; kayıtlı videolarla FPS, çıkarım gecikmesi, CPU, RAM ve işlemci sıcaklığı ölçülecek, kamera düzelince canlı görüntü ve uçtan uca gecikme ayrıca test edilecek. Daha önce listelenen aday sınıflar: ayı, yaban domuzu, sansar, porsuk, kirpi, tilki/köpek, insan, kemirgen (hangi 5 sınıfın modelde olduğu henüz bildirilmedi). Özel modelin insan algılama yeteneği ayrıca doğrulanacaktır; doğrulanmadan insan yokluğu varsayılmaz. Bilinmeyen sınıf ve düşük güven durumunda caydırma yok. İnsan algısında caydırma yapılmaz (siren ve otomatik caydırıcı ışık kapalı); kayıt/bildirim tercih edilir. İnsan görüntülerinin kalıcı kaydı varsayılan olarak kapalıdır. İnsan ve hayvan aynı karedeyse güvenlik önceliklidir.
+
+Mevcut prototipte bütün uygun hayvanlar için aynı 12 V siren kullanılır. Hayvan türüne özel ses dosyaları, ultrason, ses frekansı üretimi veya ışık parlaklığı kontrolü mevcut donanımın yeteneği değildir. Röleyle hızlı strobe üretme. Işık/ses süreleri, cooldown, güven eşikleri ve izin verilen açı aralıkları yapılandırılabilir; doğrulanmamış değerler saha kullanımına açılmaz. Hayvan türlerine göre caydırma izinleri ve süreleri yapılandırılabilir olur; doğrulanmamış caydırma politikaları gerçek donanımda etkinleştirilmez. Kamera çalışmıyorsa veya görüntü güvenilir değilse otomatik caydırma yapılmaz. Süresiz aktivasyon yasak; monotonic clock ve bağımsız zaman aşımı mekanizması tasarla. Arı stresi ve hayvan refahı açısından saha parametreleri ayrıca onaylanmalı.
+
+Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcut kabul etme): türe özel yönlü ses/ışık, IR gece görüşü (NoIR kamera için IR aydınlatıcı ileride eklenecek), 360° kapsama (mevcut prototipte MG996R ve tek HC-SR505 kullanılır), çoklu PIR/farklı hareket sensörleri ve farklı motor tipleri, 2–5 günlük anti-habituasyon varyasyonları, tek kovanda mikrofon/sıcaklık/nem/ivme ile stres kontrolü, LoRaWAN/MQTT ve bildirim, güneş paneli/batarya enerji yönetimi. CO2 sensörü ve su püskürtme kapsam dışıdır. Gelecekte stres algılanırsa sessiz mod. İnsan için siren yok.
+
+## 6a. Kesinleşen kararlar (18 Aralık 2026, kullanıcı onaylı)
+- Mimari, geliştirme planı ve güvenlik yaklaşımı onaylandı; Aşama 1 başlatıldı. Sonraki aşamaya kullanıcı onayı olmadan geçilmez.
+- Kapalı çevrimli görsel hedef takibi kullanılacak (kamera hareketli platform üzerinde).
+- Şimdilik yeni donanım alınmayacak, mevcut bağlantılar değişmeyecek. Hareket algılama ve motor katmanları ileride farklı sensör/çoklu PIR/farklı motorlara geçişe izin verecek kadar soyut, ama gereksiz karmaşıklıktan uzak tutulacak (`MotionSource`, `PositionAxis` arayüzleri).
+- Yazılımsal watchdog kullanılır; işletim sistemi kilitlenmesi, süreç öldürülmesi veya güç kaybına karşı garanti sağlamadığı belgelenir.
+- Boot güvenliği önerisi (`/boot/firmware/config.txt` içinde `gpio=17,22=op,dh`) kabul edildi ancak şimdi uygulanmayacak; ileride kullanıcı gözetiminde uygulanıp test edilecek.
+- Röleler Active LOW; açılış, kapanış, hata ve zaman aşımında OFF.
+- Servo açıları, hızları, eksen yönleri ve mekanik sınırlar yapılandırılabilir. Güvenli değerler fiziksel yük testleriyle belirlenecek; o zamana kadar `validated = false` ve saha (`profile = "field"`) için onaylı değildir.
+- Servo kapanış davranışı (`hold`/`release`) yapılandırılabilir; fiziksel testlerden sonra kesinleştirilecek.
+- Geçici hatalarda sınırlı otomatik toparlanma, kritik hatalarda manuel müdahale (röle fault'u yalnızca açık `reset_fault()` ile temizlenir).
+- Mevcut prototipte tek tip siren ve aç/kapa kontrollü projektör kullanılır.
+
+## 7. Önerilen depo mimarisi
+Mevcut depo varsa önce incele, kullanıcı kodunu koru. Aşağıdaki yapı başlangıç önerisiydi; Aşama 1'de buna ek olarak `hardware/interfaces.py` (sözleşmeler), `hardware/mock.py`, `hardware/real.py` (gerçek backend'ler, lazy import), `hardware/factory.py` (backend seçimi ve güvenli açılış/kapanış sırası), `configs/default.toml`, `pyproject.toml` (pytest ayarları), `requirements-dev.txt` ve `tests/physical/` (opt-in, `--run-physical`) eklendi.
+```text
+BeeGuard/
+  CLAUDE.md
+  README.md
+  main.py
+  config.py
+  hardware/
+    __init__.py
+    pir.py
+    servo.py
+    relay.py
+    light.py
+    siren.py
+  vision/
+    __init__.py
+    camera.py
+    detector.py
+    tracking.py
+  core/
+    __init__.py
+    controller.py
+    deterrence.py
+  tests/
+  models/
+  logs/
+  requirements.txt
+  .gitignore
+```
+Donanım erişimini arayüz/adaptörlerle soyutla; gerçek ve mock backend aynı sözleşmeyi kullansın. Röle sürücüsünü tek sahip yönetsin. Servo kontrolü açı clamp, hız sınırlama, deadband ve kalibrasyon içersin. Güvenli varsayılan: mock/dry-run; gerçek donanım açıkça seçilmeli, caydırma ayrıca açıkça etkinleştirilmeli. Donanım modülleri import edildiğinde GPIO/I2C işlemi başlatmasın. Merkezi controller güvenlik politikasının tek karar noktası olsun. Kamera hatası, I2C hatası, GPIO hatası, SIGINT/SIGTERM ve istisnalarda güvenli kapanış uygulanmalı. Fiziksel güvenlik yazılımsal cleanup'a bağımlı bırakılmamalı.
+
+## 8. Geliştirme sırası ve kabul kriterleri
+- Aşama 1: depo/ortam incelemesi, config, donanım arayüzleri, mock backend, PIR/röle/servo modülleri ve unit testler. Kamera veya YOLO kurulumu bu aşamanın ön koşulu değildir.
+- Aşama 2: merkezi durum makinesi, zaman aşımı, cooldown, güvenli kapanış, simüle olaylarla entegrasyon testleri.
+- Aşama 3: kamera/video/mock kaynakları ve YOLO adaptörü, sınıf eşlemesi, performans ölçümü.
+- Aşama 4: hedef takibi, kamera/servo kalibrasyonu ve güvenli caydırma politikası.
+- Aşama 5: kullanıcı gözetiminde fiziksel testler, yüklü servo testi, eş zamanlı sistem testi ve saha güvenlik doğrulaması.
+
+Testler: active-low dönüşümü, açılış/kapanış OFF, hata/timeout OFF, insan/bilinmeyen sınıf engeli, düşük güven, açı sınırları, hedef kaybı, cooldown, mock izolasyonu, kamera kesintisi, tekrarlı PIR olayları. Testler donanım olmadan çalışabilmeli. Fiziksel testleri ayrı ve opt-in tut. Çalıştırılan testleri, sonuçları ve çalıştırılamayan testleri ayrı raporla.
+
+## 9. Claude Code çalışma kuralları
+- Kullanıcıyla Türkçe iletişim kur; kod tanımlayıcıları İngilizce, anlaşılır ve tutarlı olsun.
+- İlk oturumda depo, işletim sistemi, Python ortamı ve mevcut dosyaları incele; kısa plan ve belirsizlikleri bildir. Önce Aşama 1 ile sınırla; sonraki aşamalara kendiliğinden geçme.
+- Kullanıcının onayı olmadan pinleri, voltajları, bağlantıları, mekanik sınırları veya proje kapsamını değiştirme. Eksik bilgiyi uydurma.
+- Basit, modüler, type hint içeren ve test edilebilir Python yaz. Gereksiz framework ve bağımlılık ekleme.
+- Gerçek GPIO, röle, servo, siren ve projektör testlerini kullanıcı hazır olduğunu söylemeden çalıştırma. SSH erişimi veya fiziksel donanım varmış gibi davranma.
+- sudo, sistem paketleri, servis kurulumu, reboot, silme ve uzak makinede değişiklikler için önceden onay al. Otomatik başlangıç servisini güvenlik testlerinden önce etkinleştirme.
+- Mevcut değişiklikleri koru; izinsiz git reset/force push yapma. Gizli anahtarları, kişisel verileri, ham kayıtları ve büyük model dosyalarını depoya ekleme.
+- Her aşama sonunda değişen dosyaları, mimari kararları, test komutlarını, gerçek sonuçları, açık riskleri ve sonraki adımı bildir. README ve bağımlılık listesini güncel tut.
+- Bu dosyada öneri olarak belirtilen mimari kararlar kullanıcı onayıyla değişebilir. Donanım doğrulaması ve yeni kararlar geldikçe bu dosyayı kullanıcıyla birlikte güncelle.

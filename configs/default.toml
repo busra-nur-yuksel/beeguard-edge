@@ -1,0 +1,80 @@
+# BeeGuard default configuration (Stage 1: hardware layer).
+#
+# Safe defaults: mock backends + dry-run. Real hardware must be selected
+# explicitly (system.mode = "real") AND actuators must be armed explicitly
+# (system.dry_run = false).
+#
+# Every item marked `validated = false` is a PLACEHOLDER. It has not been
+# confirmed by a physical load / field test and is NOT approved for field
+# use. `system.profile = "field"` refuses to start while any item is
+# unvalidated.
+#
+# Pin numbers are BCM. Do not change wiring-related values without updating
+# CLAUDE.md and re-verifying the hardware.
+
+[system]
+mode = "mock"              # "mock" | "real"
+dry_run = true             # true: relays and servos are never driven physically
+profile = "prototype"      # "prototype" | "field"
+log_level = "INFO"
+gpio_pin_factory = "lgpio" # gpiozero pin factory on the Pi ("lgpio" | "default")
+
+[pir]
+name = "pir_main"
+pin = 27                   # HC-SR505 OUT, physical pin 13
+pull_down = true           # disconnected sensor reads LOW (= no motion)
+debounce_s = 0.05
+min_event_interval_s = 10.0  # HC-SR505 holds HIGH ~8 s; retriggers inside are coalesced
+warmup_s = 10.0            # ignore edges right after start (unverified for this unit)
+stuck_active_warn_s = 120.0
+poll_interval_s = 0.05
+
+[relay]
+active_low = true          # HIGH = OFF, LOW = ON
+watchdog_period_s = 0.1    # independent timeout thread period
+heartbeat_timeout_s = 2.0  # all channels OFF if the owner stops sending heartbeats (0 = disabled)
+
+[relay.channels.light]     # Helios Opto HS 3827 projector, relay CH1 COM/NO
+pin = 17
+max_on_s = 10.0            # PLACEHOLDER hard cap per activation
+min_off_s = 2.0            # anti-strobe: minimum OFF time before switching ON again
+validated = false
+
+[relay.channels.siren]     # 12 V active siren, relay CH2 COM/NO
+pin = 22
+max_on_s = 5.0             # PLACEHOLDER
+min_off_s = 2.0
+validated = false
+
+[servo]
+i2c_bus = 1
+address = 0x40             # Waveshare PCA9685 HAT (0x70 = PCA9685 all-call address)
+frequency_hz = 50
+shutdown_behavior = "hold" # "hold" | "release" -- to be decided after loaded tests
+update_interval_s = 0.02
+
+[servo.pan]                # MG996R on PCA9685 channel 0
+channel = 0
+min_angle_deg = 75.0       # tested UNLOADED only
+max_angle_deg = 105.0      # tested UNLOADED only
+center_angle_deg = 90.0
+max_speed_dps = 30.0       # PLACEHOLDER
+deadband_deg = 0.5
+inverted = false           # axis direction not yet measured
+min_pulse_us = 750         # adafruit ServoKit default (used in manual tests)
+max_pulse_us = 2250
+actuation_range_deg = 180.0
+validated = false
+
+[servo.tilt]               # MG996R on PCA9685 channel 1
+channel = 1
+min_angle_deg = 75.0
+max_angle_deg = 105.0
+center_angle_deg = 90.0
+max_speed_dps = 20.0
+deadband_deg = 0.5
+inverted = false
+min_pulse_us = 750
+max_pulse_us = 2250
+actuation_range_deg = 180.0
+validated = false

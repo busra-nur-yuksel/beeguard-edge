@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+beeguard-env/
+*.egg-info/
+
+# Local configuration overrides (may contain site-specific values)
+configs/local*.toml
+
+# Logs, recordings, raw captures (may contain personal data)
+logs/*
+!logs/.gitkeep
+recordings/
+captures/
+*.h264
+*.mp4
+*.avi
+*.mkv
+
+# Model weights (large files, provided separately)
+models/*
+!models/.gitkeep
+*.pt
+*.onnx
+*.tflite
+*.engine
+*.ncnn.*
+
+# Secrets
+.env
+*.key
+*.pem
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Claude Code local settings
+.claude/settings.local.json

@@ -1,0 +1,2 @@
+# Development / test dependencies (Windows and Pi).
+pytest>=8

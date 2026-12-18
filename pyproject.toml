@@ -1,0 +1,11 @@
+[project]
+name = "beeguard"
+version = "0.1.0"
+description = "BeeGuard hive protection prototype - hardware control software"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "physical: test against REAL hardware; opt-in with --run-physical, user supervision required",
+]

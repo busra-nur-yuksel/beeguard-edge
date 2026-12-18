@@ -1,0 +1,8 @@
+# Runtime dependencies on the Raspberry Pi (target).
+# On Raspberry Pi OS, gpiozero and lgpio normally come from apt
+# (python3-gpiozero, python3-lgpio) and are visible in the venv created with
+# --system-site-packages. Do not force-install them into system Python.
+# The markers keep `pip install -r requirements.txt` a no-op on Windows.
+gpiozero>=2.0; sys_platform == "linux"
+lgpio>=0.2; sys_platform == "linux"
+adafruit-circuitpython-servokit>=1.3; sys_platform == "linux"

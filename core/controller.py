@@ -33,20 +33,24 @@ from enum import Enum
 from typing import Any
 
 from config import BeeGuardConfig
+from core.aiming import AimController, PoseHistory, SearchPlanner
 from core.deterrence import DeterrenceSession
 from core.events import EventRecorder
 from core.faults import TransientErrorTracker
 from core.policy import Candidate, DeterrencePolicy, FrameAssessment, TargetConfirmer, assess_result
+from core.telemetry import build_status
 from hardware.factory import Hardware
 from hardware.interfaces import DEFAULT_CLOCK, Clock, HardwareError, MotionEvent
 from hardware.relay import RelayError
 from hardware.servo import ServoError
+from vision.tracking import TargetTracker, Track
 from vision.types import VisionResult
 from vision.worker import VisionFeed
 
 log = logging.getLogger(__name__)
 
 VISION_HEALTH_CHECK_S = 1.0
+ACTIVE_STATES = frozenset({"DETECTING", "TRACKING", "DETERRENCE"})
 
 
 class State(str, Enum):
@@ -100,7 +104,7 @@ class Controller:
         vision: VisionFeed,
         recorder: EventRecorder,
         *,
-        aiming_calibrated: bool = False,
+        aiming_calibrated: bool | None = None,
         clock: Clock = DEFAULT_CLOCK,
     ) -> None:
         self._cfg = cfg
@@ -108,7 +112,20 @@ class Controller:
         self._vision = vision
         self._rec = recorder
         self._clock = clock
-        self._policy = DeterrencePolicy(cfg, aiming_calibrated=aiming_calibrated, clock=clock)
+        calibrated = cfg.aiming.calibrated if aiming_calibrated is None else aiming_calibrated
+        self._policy = DeterrencePolicy(cfg, aiming_calibrated=calibrated, clock=clock)
+        self._tracker = TargetTracker(
+            cfg.tracking,
+            aim_point=(cfg.aiming.aim_x, cfg.aiming.aim_y),
+            min_hits=cfg.vision.confirm_frames,
+        )
+        self._aimer = AimController(cfg.aiming, hardware.pan_tilt)
+        self._poses = PoseHistory()
+        self._search = SearchPlanner(cfg.search)
+        self._aim_track_id: int | None = None
+        self._target_track_id: int | None = None
+        self._aim_reported: tuple[bool, bool] = (False, False)  # (aimed, out_of_reach)
+        self._next_status = 0.0
         self._confirmer = TargetConfirmer(cfg.vision.confirm_frames, cfg.vision.max_missed_frames)
         self._errors = TransientErrorTracker(
             cfg.controller.max_transient_errors, cfg.controller.transient_window_s, clock
@@ -159,6 +176,27 @@ class Controller:
     def target(self) -> Candidate | None:
         return self._target
 
+    @property
+    def tracker(self) -> TargetTracker:
+        return self._tracker
+
+    @property
+    def aimer(self) -> AimController:
+        return self._aimer
+
+    def status(self) -> dict[str, Any]:
+        """Structured status (schema ``beeguard.status/1``), see core/telemetry.py."""
+        return build_status(
+            state=self._state.value,
+            track=self._tracker.selected if self._state.value in ACTIVE_STATES else None,
+            aim=self._aimer.last,
+            pan_tilt=self._hw.pan_tilt,
+            relays=self._hw.relays,
+            fault=self._fault_reason,
+            tracks=len(self._tracker.tracks),
+            live=self._cfg.actuators_live,
+        )
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "state": self._state.value,
@@ -191,6 +229,7 @@ class Controller:
             raise StartupError(f"hardware open failed: {exc}") from exc
         self._state = State.IDLE
         self._entered_at = self._clock()
+        self._record_pose(self._entered_at)
         self._vision.set_active(False)
         self._vision.start()
         unhealthy = {n: s.summary for n, s in self._hw.health().items() if not s.ok}
@@ -219,6 +258,7 @@ class Controller:
             self._check_vision_worker(now)
             motion = self._poll_motion()
             self._hw.pan_tilt.update()
+            self._record_pose(now)
             result = self._take_new_result()
             handler = {
                 State.IDLE: self._on_idle,
@@ -228,6 +268,7 @@ class Controller:
                 State.COOLDOWN: self._on_cooldown,
             }[self._state]
             handler(now, motion, result)
+            self._maybe_status(now)
         except ServoError as exc:
             self._critical(f"servo failure: {exc}")
         except RelayError as exc:
@@ -314,20 +355,26 @@ class Controller:
             self._transition(State.IDLE, "camera unreliable")
             self._transient("camera_unreliable", "no fresh vision result while detecting")
             return
+        track: Track | None = None
         if result is not None and result.ok:  # UNUSABLE frames are simply skipped
             assessment = self._assess(result)
+            track = self._follow(now, result, assessment)
             target = self._confirmer.update(assessment)
             if target is not None:
-                self._target = target
+                chosen = self._tracker.select_label(target.label)
+                self._target = chosen.as_candidate() if chosen is not None else target
                 self._rec.record(
                     "target_confirmed",
-                    label=target.label,
-                    confidence=round(target.confidence, 3),
-                    bbox=target.bbox,
+                    label=self._target.label,
+                    confidence=round(self._target.confidence, 3),
+                    bbox=self._target.bbox,
                     frames=self._confirmer.hits,
+                    track_id=None if chosen is None else chosen.track_id,
+                    status=self.status(),
                 )
-                self._transition(State.TRACKING, f"target {target.label} confirmed")
+                self._transition(State.TRACKING, f"target {self._target.label} confirmed")
                 return
+        self._step_search(now, track)
         if now >= self._detect_deadline:
             self._transition(State.IDLE, "detecting timeout")
 
@@ -342,27 +389,35 @@ class Controller:
             self._transient("camera_unreliable", "vision lost while tracking")
             return
         fresh: FrameAssessment | None = None
+        seen_now = False
         if result is not None and result.ok:
             fresh = self._assess(result)
+            track = self._follow(now, result, fresh)
             if fresh.blocked:
                 self._transition(State.DETECTING, f"blocked: {fresh.block_reason}")
                 return
-            seen = fresh.best_of(self._target.label)
-            if seen is not None:
-                self._target, self._target_seen_at = seen, now
+            seen_now = self._update_target(track, now)
         if now - self._target_seen_at > self._cfg.controller.target_lost_s:
-            self._rec.record("target_lost", label=self._target.label, state=State.TRACKING.value)
+            self._rec.record("target_lost", label=self._target.label, state=State.TRACKING.value,
+                             status=self.status())
+            self._start_search(now)
             self._transition(State.DETECTING, "target lost")
             return
         if now >= self._tracking_deadline:
             self._transition(State.COOLDOWN, "max tracking time")
             return
-        # Stage 4: aim the pan-tilt at the target here (closed-loop tracking).
-        if fresh is None or fresh.best_of(self._target.label) is None:
+        if fresh is None or not seen_now:
             return  # decide only on a fresh frame that shows the target
         assert result is not None
         if self._require_human_check and not result.human_checked:
             self._deny("frame was not checked by the human detector")
+            return
+        aim = self._aimer.last
+        if aim is not None and aim.out_of_reach:
+            self._deny("target outside the mechanical pan/tilt range")
+            return
+        if not self._aimer.aimed:
+            self._deny("not aimed at the target yet")
             return
         decision = self._policy.decide(self._target)
         if not decision.allowed:
@@ -392,15 +447,18 @@ class Controller:
                 self._end_deterrence("human check missing")
                 return
             assessment = self._assess(result)
+            track = self._follow(now, result, assessment)  # keeps tracking during deterrence
             if assessment.blocked:
                 self._end_deterrence(f"blocked: {assessment.block_reason}")
                 return
-            seen = assessment.best_of(self._target.label)
-            if seen is not None:
-                self._target, self._target_seen_at = seen, now
+            self._update_target(track, now)
         if now - self._target_seen_at > self._cfg.controller.target_lost_s:
-            self._rec.record("target_lost", label=self._target.label, state=State.DETERRENCE.value)
+            self._rec.record("target_lost", label=self._target.label, state=State.DETERRENCE.value,
+                             status=self.status())
             self._end_deterrence("target lost")
+            return
+        if self._aimer.off_target_for(now) > self._cfg.aiming.max_off_target_s:
+            self._end_deterrence("lost aim on target")
             return
         if self._session.finished():
             self._end_deterrence("completed")
@@ -425,6 +483,7 @@ class Controller:
             self._transient("relay_refused", str(exc))
             return
         self._policy.record_activation()
+        self._tracker.locked = True  # no target switching while outputs are on
         self._rec.record(
             "deterrence_started",
             label=label,
@@ -432,6 +491,7 @@ class Controller:
             light_s=light_s,
             siren_s=siren_s,
             live=self._cfg.actuators_live,
+            status=self.status(),
         )
         self._transition(State.DETERRENCE, f"deterring {label}")
 
@@ -469,20 +529,111 @@ class Controller:
                 self._last_alive_at = None
                 self._last_rejected = ()
                 self._vision.set_active(True)
+                self._tracker.reset()
+                self._aimer.reset()
+                self._aim_track_id = None
             self._detect_deadline = now + self._cfg.controller.detecting_timeout_s
             self._confirmer.reset()
             self._target = None
+            self._target_track_id = None
+            self._tracker.locked = False
         elif dst is State.TRACKING:
             self._target_seen_at = now
             self._tracking_deadline = now + self._cfg.controller.max_tracking_s
+            selected = self._tracker.selected
+            self._target_track_id = None if selected is None else selected.track_id
+            self._search.stop()
         elif dst in (State.IDLE, State.COOLDOWN, State.FAULT):
             self._vision.set_active(False)
             self._target = None
+            self._target_track_id = None
             self._confirmer.reset()
+            self._tracker.reset()
+            self._aimer.reset()
+            self._aim_track_id = None
+            self._aim_reported = (False, False)
+            self._search.stop()
+            if dst is not State.FAULT and self._cfg.aiming.home_on_idle:
+                self._aimer.home()
             if dst is State.COOLDOWN:
                 self._suppressed_motion = 0
             if dst is State.IDLE and src is State.COOLDOWN and self._suppressed_motion:
                 self._rec.record("motion_suppressed_in_cooldown", count=self._suppressed_motion)
+
+    # ---- tracking / aiming ------------------------------------------------------
+
+    def _record_pose(self, now: float) -> None:
+        pan, tilt = self._hw.pan_tilt.pan.current_logical, self._hw.pan_tilt.tilt.current_logical
+        if pan is not None and tilt is not None:
+            self._poses.record(now, pan, tilt)
+
+    def _follow(self, now: float, result: VisionResult, assessment: FrameAssessment) -> Track | None:
+        """Update tracks and aim at the selected one (closed loop)."""
+        track = self._tracker.update(assessment.candidates, now)
+        block = assessment.block_reason or ""
+        if block.startswith("human:") and self._cfg.aiming.freeze_on_human:
+            self._aimer.hold()  # never move the platform while a human is visible
+            self._search.stop()
+            return track
+        if track is None or not track.matched:
+            return track
+        if track.track_id != self._aim_track_id:
+            self._aimer.reset()
+            self._aim_reported = (False, False)
+            self._aim_track_id = track.track_id
+        if now - result.captured_at > self._cfg.aiming.max_pose_lag_s:
+            return track  # too old to compensate for platform motion
+        pose = self._poses.at(result.captured_at)
+        if pose is None:
+            return track
+        self._search.stop()
+        aim = self._aimer.update(track.center, result.captured_at, pose, now)
+        reported = (aim.aimed, aim.out_of_reach)
+        if reported != self._aim_reported:
+            if aim.aimed and not self._aim_reported[0]:
+                self._rec.record("target_aimed", track_id=track.track_id, label=track.label,
+                                 error_deg=[round(e, 2) for e in aim.error_deg])
+            if aim.out_of_reach and not self._aim_reported[1]:
+                self._rec.record("target_out_of_reach", track_id=track.track_id, label=track.label,
+                                 target_deg=[round(a, 1) for a in aim.target_abs_deg])
+            self._aim_reported = reported
+        return track
+
+    def _update_target(self, track: Track | None, now: float) -> bool:
+        """Follow the selected track; returns True if the target is visible in this frame."""
+        if track is None or not track.matched:
+            return False
+        if self._target_track_id is not None and track.track_id != self._target_track_id:
+            self._rec.record("target_switched", from_track=self._target_track_id,
+                             to_track=track.track_id, label=track.label)
+        self._target_track_id = track.track_id
+        self._target = track.as_candidate()
+        self._target_seen_at = now
+        return True
+
+    def _start_search(self, now: float) -> None:
+        aim = self._aimer.last
+        if aim is None or not self._cfg.search.enabled:
+            return
+        self._search.start(aim.target_abs_deg, self._aimer.target_velocity(), now)
+        self._rec.record("search_started", origin_deg=[round(a, 1) for a in aim.target_abs_deg])
+
+    def _step_search(self, now: float, track: Track | None) -> None:
+        if not self._search.active or (track is not None and track.matched):
+            return
+        target = self._search.target(now)
+        if target is None:
+            self._rec.record("search_finished", found=False)
+            self._aimer.hold()
+            return
+        if self._cfg.aiming.enabled:
+            self._hw.pan_tilt.set_target(*target)
+
+    def _maybe_status(self, now: float) -> None:
+        if self._state.value not in ACTIVE_STATES or now < self._next_status:
+            return
+        self._next_status = now + self._cfg.events.telemetry_interval_s
+        self._rec.record("status", **self.status())
 
     def _poll_motion(self) -> MotionEvent | None:
         try:

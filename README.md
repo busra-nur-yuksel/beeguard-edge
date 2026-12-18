@@ -2,12 +2,12 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 3 tamamlandı (kamera/video kaynakları, kalite kapısı, YOLO11n yaban hayatı modeli, COCO insan güvenlik dedektörü, ölçüm araçları).**
+> **Durum: Aşama 4 tamamlandı (çok hedefli takip, kapalı çevrimli pan-tilt yönelme, sınırlı yeniden arama, yapılandırılmış durum olayları).**
 >
-> - Yazılım yalnızca Windows üzerinde mock backend'ler, simülasyon ve gerçek model çıkarımıyla test edildi.
-> - Raspberry Pi üzerinde henüz çalıştırılmadı; Picamera2 entegrasyonu yalnızca sahte kütüphaneyle test edildi.
-> - Hiçbir fiziksel güvenlik parametresi ve hiçbir algılama başarısı saha koşullarında doğrulanmış değildir.
-> - Hedefe yönelme (Aşama 4) henüz yok.
+> - Yazılım yalnızca Windows üzerinde mock backend'ler, kapalı çevrim simülasyonu ve gerçek model çıkarımıyla test edildi.
+> - Raspberry Pi üzerinde henüz çalıştırılmadı.
+> - Kalibrasyon değerleri (FOV, eksen yönleri, kazançlar, boresight) **ölçülmemiş yer tutuculardır**; `aiming.calibrated = false`.
+> - Hiçbir fiziksel güvenlik parametresi ve algılama başarısı saha koşullarında doğrulanmış değildir.
 
 ## Klasör yapısı
 
@@ -30,12 +30,15 @@ core/
   deterrence.py         Süreyle sınırlı caydırma oturumu (projektör/siren)
   faults.py             Geçici hata sayacı (pencere aşılırsa FAULT)
   events.py             JSON Lines olay kaydı (bloklamayan yazıcı thread'i)
+  aiming.py             Kamera geometrisi, gecikme telafisi, kapalı çevrimli yönelme, yeniden arama
+  telemetry.py          Yapılandırılmış durum olayı (şema beeguard.status/1)
   runtime.py            Config → donanım + vision + kayıt + controller
 vision/
   types.py              Detection, Frame, DetectorOutput, VisionResult
   camera.py             FrameSource: Mock, VideoFile, ImageFolder, Picamera2 (IMX219 NoIR)
   quality.py            Kalite kapısı: geçersiz/bayat/karanlık/parlak/düz/bulanık
   detector.py           YOLO yaban hayatı + COCO insan dedektörü, SafetyDetector
+  tracking.py           Çok hedefli iz takibi, histerezisli kararlı hedef seçimi
   worker.py             Arka plan yakalama/kalite/çıkarım thread'i (controller'ı bloklamaz)
 tools/
   benchmark.py          Performans ölçümü (Pi 4 için): gecikme, FPS, CPU, RAM, sıcaklık
@@ -190,6 +193,77 @@ python -m tools.evaluate  --config configs/wildlife.toml --dataset DIR/test --cl
 
 - `benchmark` şunları ölçer: kare çözme, kalite kapısı, yaban hayatı modeli, insan modeli ve ikisinin birlikte gecikmesi (p50/p95/max), FPS, süreç ve sistem CPU kullanımı, RSS bellek, SoC sıcaklığı ve `vcgencmd get_throttled` bayrakları. Rapor `logs/benchmarks/` altına JSON olarak yazılır.
 - `evaluate` bir saha doğrulaması **değildir**: kullanılan görüntüler eğitim verisiyle örtüşüyor olabilir.
+
+## Hedef takibi ve yönelme (Aşama 4)
+
+Kamera, projektör ve siren aynı hareketli platformda. Hedef, görüntüde boresight noktasına (`aiming.aim_x`, `aim_y`) getirildiğinde üçü birden hedefe yönelmiş olur.
+
+**Takip** (`vision/tracking.py`, `[tracking]`):
+
+- Hedef türlerin tespitleri kareler arasında etiket ve merkez mesafesine göre ilişkilendirilir (`assoc_max_dist`).
+- Her iz için bir skor hesaplanır:
+
+  ```text
+  skor = 10·öncelik + güven + 0.5·alan − 0.5·nişan noktasına uzaklık
+  ```
+
+  Ağırlıklar yapılandırılabilir.
+- Seçili hedef, başka bir hedef skorunu `switch_margin` (%25) kadar aşsa bile hemen değişmez. Bunun için o hedefin `switch_hold_frames` (3) kare art arda daha iyi olması ve yeterince görülmüş olması gerekir. Bu, benzer hayvanlar arasında gidip gelmeyi önler.
+- **Caydırma sırasında hedef kilitlenir**, hedef değişimi olmaz.
+
+**Yönelme** (`core/aiming.py`, `[aiming]`):
+
+1. **Piksel → açı:** pinhole modeliyle (`hfov_deg`, `vfov_deg`, `pan_sign`, `tilt_sign`).
+2. **Gecikme telafisi:** hata, karenin **yakalandığı andaki** platform pozisyonuna göre hesaplanır (pozisyon geçmişi). Çıkarım sürerken platformun yaptığı hareket hedefi kaçırtmaz.
+3. **Oransal düzeltme:** kazanç ≤ 1 olduğu için tasarım gereği aşma (overshoot) yoktur. Kare başına en fazla `max_step_deg` kadar düzeltilir.
+4. **Titreşim önleme:** deadband (1°), devam histerezisi (2°) ve iz merkezinde EMA yumuşatma birlikte kullanılır. Ardından servo katmanının kendi hız sınırı, deadband'i ve mekanik sınırlara kırpması devreye girer.
+5. **"Nişanlı" sayılma:** hata `on_target_frames` (3) kare art arda `on_target_deg` (3°) altında kalmalıdır.
+
+Mekanik sınırlar korunur: servolar 360° dönemez ve mevcut sınır ±15°'dir. Ulaşılamayacak bir hedef için `target_out_of_reach` olayı yazılır ve caydırma yapılmaz.
+
+**Caydırmaya ek koşullar:**
+
+- Hedefe nişan alınmış olmalı ve hedef ulaşılabilir olmalı.
+- Caydırma sırasında takip devam eder. `max_off_target_s` (1 sn) boyunca nişan kaybedilirse çıkışlar kapanır.
+- İnsan görünürken platform **hareket etmez** (`freeze_on_human`).
+
+**Hedef kaybı:**
+
+- **TRACKING sırasında** kaybolursa sınırlı yeniden arama yapılır (`[search]`): önce `hold_s` süresince bekler, sonra hedefin son tahmini hareket yönünde en fazla `speed_dps` hızla ve son konumdan en fazla `max_offset_deg` uzağa kadar arar; `timeout_s` sonunda durur. Arama sırasında çıkışlar her zaman kapalıdır.
+- **Caydırma sırasında** kaybolursa çıkışlar kapanır ve sistem COOLDOWN'a geçer. Hayvan kovalanmaz.
+- IDLE ve COOLDOWN durumlarında platform hız sınırlı olarak merkeze döner (`home_on_idle`).
+
+**Kalibrasyon (Aşama 5'te, gözetim altında yapılacak):**
+
+1. Servo eksen yönleri: `servo.*.inverted`.
+2. Görüntü → eksen işaretleri: `aiming.pan_sign`, `aiming.tilt_sign`.
+3. Kameranın gerçek görüş açısı: `hfov_deg`, `vfov_deg`.
+4. Projektör ışınının görüntüdeki yeri (boresight): `aim_x`, `aim_y`.
+5. Yüklü platformla güvenli hız ve kazanç değerleri.
+
+Bunlar ölçülüp `aiming.calibrated = true` yapılmadan gerçek donanımda caydırma reddedilir.
+
+Kalibrasyon hataları test edildi:
+- Yanlış eksen işaretinde sistem asla nişan alamaz, dolayısıyla caydırma da olmaz.
+- FOV değeri %20 yanlış olsa bile sistem yine yakınsar, yalnızca daha yavaş.
+
+**Yapılandırılmış olaylar (ileride mobil uygulama için):**
+
+Takip sırasında saniyede bir (`events.telemetry_interval_s`) bir `status` olayı yazılır. Aynı bilgi `target_confirmed`, `deterrence_started` ve `target_lost` olaylarında da yer alır.
+
+```json
+{"schema": "beeguard.status/1", "state": "DETERRENCE", "live_actuators": false,
+ "target": {"track_id": 3, "label": "wild_boar", "confidence": 0.91,
+            "center": [0.51, 0.49], "bbox": [...], "visible": true},
+ "tracks": 1,
+ "aim": {"error_deg": [0.4, -0.2], "aimed": true, "moving": false, "out_of_reach": false},
+ "servo": {"pan_deg": 8.2, "tilt_deg": -3.1, "pan_target_deg": 8.2, "tilt_target_deg": -3.1, "fault": null},
+ "deterrence": {"light": true, "siren": true, "light_remaining_s": 3.2,
+                "siren_remaining_s": 1.2, "relay_fault": null},
+ "fault": null}
+```
+
+Yeni olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched`, `search_started`, `search_finished`. Ağ entegrasyonu (MQTT, LoRaWAN, uygulama) henüz yok.
 
 ## Güvenlik mekanizmaları (yazılım)
 

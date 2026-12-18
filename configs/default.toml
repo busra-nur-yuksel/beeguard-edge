@@ -169,3 +169,50 @@ directory = "logs"           # JSON Lines, one file per day; never committed
 max_queue = 1000             # events dropped (and counted) if the writer falls behind
 store_images = false         # not implemented; no images are stored
 store_human_images = false   # human images are never stored by default
+telemetry_interval_s = 1.0   # periodic "status" event while active (mobile-app ready schema)
+
+# ---------------------------------------------------------------------------
+# Stage 4: target tracking, closed-loop aiming, bounded re-search
+# Camera, projector and siren share the moving pan-tilt platform: centering
+# the target on the boresight (aim_x, aim_y) aims all three.
+# ALL VALUES ARE PLACEHOLDERS until measured on the assembled platform.
+# ---------------------------------------------------------------------------
+
+[tracking]
+assoc_max_dist = 0.15        # max center jump (fraction of the image) for the same track
+max_age_s = 1.5              # unseen tracks are dropped after this
+weight_priority = 10.0       # selection score = priority dominates ...
+weight_confidence = 1.0      # ... then confidence,
+weight_area = 0.5            # size,
+weight_center = 0.5          # and closeness to the aim point (less servo motion)
+switch_margin = 0.25         # a challenger must score 25 % higher ...
+switch_hold_frames = 3       # ... on 3 consecutive frames (no target ping-pong)
+smoothing = 0.5              # EMA factor on the track center (1 = none)
+
+[aiming]
+enabled = true
+calibrated = false           # deterrence on real hardware is refused until true
+hfov_deg = 62.2              # IMX219 nominal (datasheet); measure on the platform
+vfov_deg = 48.8
+aim_x = 0.5                  # boresight of projector/siren in the image (0..1)
+aim_y = 0.5
+pan_sign = 1                 # +1: positive pan turns the view right (NOT measured)
+tilt_sign = 1                # +1: positive tilt turns the view up (NOT measured)
+pan_gain = 0.6               # fraction of the error corrected per frame (0 < g <= 1)
+tilt_gain = 0.6
+deadband_deg = 1.0           # no motion for smaller errors
+resume_deg = 2.0             # hysteresis: once settled, move again beyond this (< on_target_deg)
+max_step_deg = 5.0           # max command change per frame (no sudden jumps)
+on_target_deg = 3.0          # aimed when error < this ...
+on_target_frames = 3         # ... on 3 consecutive frames; no deterrence before
+max_off_target_s = 1.0       # deterrence stops if aiming is lost this long
+max_pose_lag_s = 2.0         # frames older than this are not used for aiming
+home_on_idle = true          # return to center (rate-limited) in IDLE / COOLDOWN
+freeze_on_human = true       # never move the platform while a human is visible
+
+[search]                     # only after losing a target BEFORE deterrence
+enabled = true
+hold_s = 1.0                 # wait at the last known position first
+max_offset_deg = 10.0        # stay within this of the last known position
+speed_dps = 10.0
+timeout_s = 6.0              # also bounded by controller.detecting_timeout_s

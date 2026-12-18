@@ -35,7 +35,7 @@ Röle mantığı: HIGH = OFF, LOW = ON. Başlangıçta, hata halinde ve kapanı�
 - Servolar 90 derece merkezlendi; 75–105 derece aralığı yüksüz denendi. Bu aralık yüklü mekanizma için güvenlik garantisi değildir.
 - Kamera sensörü algılanıyor ancak frame start timeout nedeniyle görüntü alınamıyor. Kamera adaptörü, kayıtlı video ve mock kaynakları ile geliştirme devam etmeli.
 - Projektör mekanik montajı, yüklü servo testi, kablo sabitleme, bütünleşik güç/işlev testi bekliyor.
-- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı) ve Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
+- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı), Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) ve Aşama 4 (çok hedefli takip, kapalı çevrimli yönelme, yeniden arama, durum olayları) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
 - YOLO modelleri Windows'ta gerçek çıkarımla çalıştırıldı (entegrasyon). Veri seti görüntüleri üzerindeki ölçümler saha doğrulaması değildir; görüntülerin eğitimde kullanılıp kullanılmadığı bilinmiyor.
 - Fiziksel test sonucu olmadan PASS yazma. Donanım arızasını yazılımla gizleme.
 
@@ -88,6 +88,13 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
 - Servo kapanış davranışı (`hold`/`release`) yapılandırılabilir; fiziksel testlerden sonra kesinleştirilecek.
 - Geçici hatalarda sınırlı otomatik toparlanma, kritik hatalarda manuel müdahale (röle fault'u yalnızca açık `reset_fault()` ile temizlenir).
 - Mevcut prototipte tek tip siren ve aç/kapa kontrollü projektör kullanılır.
+- Aşama 4 kararları (18 Aralık 2026):
+  - Kapalı çevrimli yönelme: pinhole modeliyle piksel→açı, yakalama anındaki platform pozisyonuna göre gecikme telafisi, kazanç ≤ 1, kare başı adım sınırı, deadband (1°) < devam histerezisi (2°) < nişan toleransı (3°), iz merkezinde EMA. Tüm kalibrasyon değerleri yer tutucudur; `aiming.calibrated = false` iken gerçek donanımda caydırma reddedilir.
+  - Hedefe nişan alınmadan (3 kare art arda) veya hedef mekanik menzil dışındayken caydırma yok. Caydırma sırasında takip sürer; nişan 1 sn kaybedilirse çıkışlar kapanır. Caydırma sırasında hedef değiştirilmez (kilit).
+  - Hedef seçimi skor + histerezis (öncelik baskın); benzer hayvanlar arasında geçiş yapılmaz.
+  - Yeniden arama yalnızca caydırma öncesi kayıplarda, sınırlı süre/açı/hızla. Caydırma sırasında kayıpta COOLDOWN (hayvan kovalanmaz). İnsan görünürken platform hareket etmez. IDLE/COOLDOWN'da merkeze dönüş.
+  - `status` olayı (şema `beeguard.status/1`) mobil uygulamaya aktarılabilecek biçimde; ağ entegrasyonu yok.
+  - İnsan dedektörü çözünürlüğü (640/960/daha yüksek) Pi üzerinde ölçülecek; `human_detection_validated = false` kalır. Model yeniden eğitilmeyecek.
 - Aşama 3 kararları (18 Aralık 2026):
   - Yaban hayatı modeli: YOLO11n, `models/beeguard_yolo11n_wildlife_best.pt` (orijinali `E:\bear_project1\beeguard_yolo11n_wildlife_best.pt`, değiştirilmez). Metadata'dan doğrulanan sınıflar: 0 Badger, 1 Bear, 2 Boar, 3 Hedgehog, 4 Marten → BeeGuard etiketleri badger, bear, wild_boar, hedgehog, marten. Modelde insan sınıfı yok. Dedektör sınıf tablosu birebir eşleşmezse başlamaz.
   - Beş türün tamamı caydırma hedefidir (kullanıcı kararı). İleride caydırılması yasak bir tür tanımlanırsa (`allowed = false`) varlığında caydırma engellenir.

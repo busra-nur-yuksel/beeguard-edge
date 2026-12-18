@@ -225,6 +225,63 @@ class EventsConfig:
     max_queue: int = 1000
     store_images: bool = False
     store_human_images: bool = False
+    telemetry_interval_s: float = 1.0
+
+
+@dataclass(frozen=True)
+class TrackingConfig:
+    """Multi-target association and stable target selection (normalized image units)."""
+
+    assoc_max_dist: float = 0.15  # max center jump between frames for the same track
+    max_age_s: float = 1.5  # tracks unseen this long are dropped
+    weight_priority: float = 10.0  # species priority dominates the score
+    weight_confidence: float = 1.0
+    weight_area: float = 0.5
+    weight_center: float = 0.5  # prefer the target closest to the aim point (less motion)
+    switch_margin: float = 0.25  # challenger must beat the current score by this fraction
+    switch_hold_frames: int = 3  # ... on this many consecutive frames
+    smoothing: float = 0.5  # EMA factor for the track center (1 = no smoothing)
+
+
+@dataclass(frozen=True)
+class AimingConfig:
+    """Image -> pan/tilt mapping and the closed-loop aiming controller.
+
+    All values are PLACEHOLDERS until measured on the assembled platform
+    (calibrated = false). Sign convention: positive logical pan turns the
+    view right, positive logical tilt turns it up, when the sign is +1.
+    """
+
+    enabled: bool = True
+    calibrated: bool = False
+    hfov_deg: float = 62.2  # IMX219 nominal full-FOV values (datasheet), not measured
+    vfov_deg: float = 48.8
+    aim_x: float = 0.5  # where the projector/siren boresight appears in the image
+    aim_y: float = 0.5
+    pan_sign: int = 1
+    tilt_sign: int = 1
+    pan_gain: float = 0.6  # fraction of the measured angle error corrected per frame
+    tilt_gain: float = 0.6
+    deadband_deg: float = 1.0  # errors below this cause no motion
+    resume_deg: float = 2.0  # once settled, move again only beyond this (hysteresis)
+    max_step_deg: float = 5.0  # max change of the commanded angle per frame
+    on_target_deg: float = 3.0  # aimed when the error stays below this ...
+    on_target_frames: int = 3  # ... on this many consecutive frames
+    max_off_target_s: float = 1.0  # deterrence stops if aiming is lost this long
+    max_pose_lag_s: float = 2.0  # older frames cannot be latency-compensated -> ignored
+    home_on_idle: bool = True
+    freeze_on_human: bool = True
+
+
+@dataclass(frozen=True)
+class SearchConfig:
+    """Bounded re-search after a target is lost while TRACKING (never during deterrence)."""
+
+    enabled: bool = True
+    hold_s: float = 1.0  # first wait at the last known position
+    max_offset_deg: float = 10.0  # never farther than this from the last known position
+    speed_dps: float = 10.0
+    timeout_s: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -237,6 +294,9 @@ class BeeGuardConfig:
     vision: VisionConfig = field(default_factory=VisionConfig)
     deterrence: DeterrenceConfig = field(default_factory=DeterrenceConfig)
     events: EventsConfig = field(default_factory=EventsConfig)
+    tracking: TrackingConfig = field(default_factory=TrackingConfig)
+    aiming: AimingConfig = field(default_factory=AimingConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
     source: str = field(default="<memory>", compare=False)
 
     @property
@@ -256,6 +316,12 @@ class BeeGuardConfig:
             if not axis.validated:
                 items.append(f"servo.{axis_name}")
         return items
+
+    def unvalidated_aiming_items(self) -> list[str]:
+        """Aiming calibration; only relevant while deterrence is enabled."""
+        if not self.deterrence.enabled:
+            return []
+        return [] if self.aiming.calibrated else ["aiming.calibrated"]
 
     def unvalidated_policy_items(self) -> list[str]:
         """Detection/deterrence policy items not yet confirmed in the field.
@@ -693,12 +759,65 @@ def _parse_events(t: dict[str, Any]) -> EventsConfig:
         max_queue=_take(t, "max_queue", int, w, d.max_queue),
         store_images=_take(t, "store_images", bool, w, d.store_images),
         store_human_images=_take(t, "store_human_images", bool, w, d.store_human_images),
+        telemetry_interval_s=_take(t, "telemetry_interval_s", float, w, d.telemetry_interval_s),
     )
     _no_leftovers(t, w)
+    _positive(cfg.telemetry_interval_s, "events.telemetry_interval_s")
     if cfg.max_queue < 10:
         raise ConfigError("events.max_queue must be >= 10")
     if cfg.store_images or cfg.store_human_images:
         raise ConfigError("events.store_images / store_human_images are not implemented yet")
+    return cfg
+
+
+def _parse_tracking(t: dict[str, Any]) -> TrackingConfig:
+    w = "tracking"
+    cfg = _parse_flat(t, TrackingConfig, w)
+    if not 0 < cfg.assoc_max_dist <= 1:
+        raise ConfigError(f"{w}.assoc_max_dist must be in (0, 1]")
+    _positive(cfg.max_age_s, f"{w}.max_age_s")
+    for name in ("weight_priority", "weight_confidence", "weight_area", "weight_center", "switch_margin"):
+        _positive(getattr(cfg, name), f"{w}.{name}", allow_zero=True)
+    if cfg.switch_hold_frames < 1:
+        raise ConfigError(f"{w}.switch_hold_frames must be >= 1")
+    _fraction(cfg.smoothing, f"{w}.smoothing")
+    return cfg
+
+
+def _parse_aiming(t: dict[str, Any]) -> AimingConfig:
+    w = "aiming"
+    cfg = _parse_flat(t, AimingConfig, w)
+    for name in ("hfov_deg", "vfov_deg"):
+        if not 5.0 <= getattr(cfg, name) <= 170.0:
+            raise ConfigError(f"{w}.{name} must be within 5..170")
+    for name in ("aim_x", "aim_y"):
+        if not 0.0 <= getattr(cfg, name) <= 1.0:
+            raise ConfigError(f"{w}.{name} must be within 0..1")
+    if cfg.pan_sign not in (-1, 1) or cfg.tilt_sign not in (-1, 1):
+        raise ConfigError(f"{w}.pan_sign / tilt_sign must be +1 or -1")
+    for name in ("pan_gain", "tilt_gain"):
+        if not 0.0 < getattr(cfg, name) <= 1.0:
+            raise ConfigError(f"{w}.{name} must be in (0, 1] (no overshoot by design)")
+    _positive(cfg.deadband_deg, f"{w}.deadband_deg", allow_zero=True)
+    if cfg.resume_deg < cfg.deadband_deg:
+        raise ConfigError(f"{w}.resume_deg must be >= deadband_deg")
+    if cfg.resume_deg >= cfg.on_target_deg:
+        raise ConfigError(f"{w}.resume_deg must be < on_target_deg (correct before losing aim)")
+    _positive(cfg.max_step_deg, f"{w}.max_step_deg")
+    if cfg.on_target_frames < 1:
+        raise ConfigError(f"{w}.on_target_frames must be >= 1")
+    _positive(cfg.max_off_target_s, f"{w}.max_off_target_s")
+    _positive(cfg.max_pose_lag_s, f"{w}.max_pose_lag_s")
+    return cfg
+
+
+def _parse_search(t: dict[str, Any]) -> SearchConfig:
+    w = "search"
+    cfg = _parse_flat(t, SearchConfig, w)
+    _positive(cfg.hold_s, f"{w}.hold_s", allow_zero=True)
+    _positive(cfg.max_offset_deg, f"{w}.max_offset_deg", allow_zero=True)
+    _positive(cfg.speed_dps, f"{w}.speed_dps")
+    _positive(cfg.timeout_s, f"{w}.timeout_s")
     return cfg
 
 
@@ -746,11 +865,15 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
             raise ConfigError("vision.human_model.conf must not exceed vision.human_min_confidence")
         if v.human_model.mode == "gated" and v.human_model.gate_hold_s < cfg.controller.target_lost_s:
             raise ConfigError("vision.human_model.gate_hold_s must be >= controller.target_lost_s")
+    if cfg.aiming.max_off_target_s > cfg.deterrence.max_session_s:
+        raise ConfigError("aiming.max_off_target_s must not exceed deterrence.max_session_s")
     if cfg.relay.heartbeat_timeout_s and cfg.relay.heartbeat_timeout_s < 2 * cfg.controller.loop_period_s:
         raise ConfigError("relay.heartbeat_timeout_s must be at least 2x controller.loop_period_s")
 
     if cfg.system.profile == "field":
-        unvalidated = cfg.unvalidated_items() + cfg.unvalidated_policy_items()
+        unvalidated = (
+            cfg.unvalidated_items() + cfg.unvalidated_policy_items() + cfg.unvalidated_aiming_items()
+        )
         if unvalidated:
             raise ConfigError(
                 "profile 'field' refused: unvalidated safety items: " + ", ".join(unvalidated)
@@ -769,6 +892,9 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
         vision=_parse_vision(_table(raw, "vision", "")),
         deterrence=_parse_deterrence(_table(raw, "deterrence", "")),
         events=_parse_events(_table(raw, "events", "")),
+        tracking=_parse_tracking(_table(raw, "tracking", "")),
+        aiming=_parse_aiming(_table(raw, "aiming", "")),
+        search=_parse_search(_table(raw, "search", "")),
         source=source,
     )
     _no_leftovers(raw, "<root>")

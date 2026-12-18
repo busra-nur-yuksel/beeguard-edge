@@ -1,0 +1,6 @@
+# Append to /boot/firmware/config.txt (PREPARED, NOT APPLIED - apply under supervision).
+# Drive the relay inputs HIGH (= OFF, active-low) as early as possible during boot,
+# before Linux and BeeGuard start. Verify with: pinctrl get 17,22
+gpio=17,22=op,dh
+# BCM2835 hardware watchdog (normally enabled by default on Raspberry Pi OS)
+dtparam=watchdog=on

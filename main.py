@@ -4,6 +4,7 @@
     python main.py --duration 10        # run for 10 s, then shut down safely
     python main.py --check              # Stage 1 hardware self-check only
     python main.py --check --no-home    # self-check without commanding the servos
+    python main.py --check --home       # real servos: home even without permissions.servo_motion
     python main.py --config my.toml     # overlay on configs/default.toml (repeatable)
     python main.py --config configs/wildlife.toml --source video --video clip.mp4
     python main.py --config configs/wildlife.toml --source images --images path/to/dir
@@ -25,6 +26,7 @@ from typing import Any
 from config import BeeGuardConfig, ConfigError, load_config
 from core.controller import StartupError
 from core.runtime import build_controller
+from core.sdnotify import SystemdNotifier
 from hardware.factory import build_hardware
 from hardware.interfaces import HardwareError
 from vision.detector import DetectorError
@@ -44,13 +46,16 @@ def install_signal_handlers(on_stop: Callable[[], None]) -> None:
 
 
 def run_self_check(cfg: BeeGuardConfig, home: bool) -> int:
+    """Hardware self-check. Real servos are only homed when explicitly allowed (Y4)."""
     hw = None
     try:
         hw = build_hardware(cfg)
+        if home and not hw.motion_permitted:
+            log.warning("servo homing skipped: permissions.servo_motion is false (use --home)")
         hw.open(home_servos=home)
         healthy = True
         for name, status in hw.health().items():
-            if name == "pan_tilt" and not home:
+            if name == "pan_tilt" and not (home and hw.motion_permitted):
                 continue
             healthy &= status.ok
             log.info("health %-8s %s %s %s", name, "OK  " if status.ok else "FAIL",
@@ -67,7 +72,7 @@ def run_self_check(cfg: BeeGuardConfig, home: bool) -> int:
 
 def run_controller(cfg: BeeGuardConfig, duration_s: float | None) -> int:
     try:
-        controller = build_controller(cfg)
+        controller = build_controller(cfg, notifier=SystemdNotifier())
     except (DetectorError, HardwareError) as exc:
         log.error("cannot build the system: %s", exc)
         return 1
@@ -93,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--images", help="image folder for --source images")
     parser.add_argument("--check", action="store_true", help="hardware self-check only")
     parser.add_argument("--no-home", action="store_true", help="self-check without servo commands")
+    parser.add_argument("--home", action="store_true",
+                        help="self-check: home REAL servos even without permissions.servo_motion")
     parser.add_argument("--duration", type=float, help="stop after this many seconds")
     args = parser.parse_args(argv)
 
@@ -121,6 +128,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg.deterrence.enabled, cfg.vision.source, cfg.vision.detector,
     )
     if args.check:
+        if args.home and cfg.actuators_live:
+            # explicit operator request for a supervised test
+            from dataclasses import replace
+
+            cfg = replace(cfg, permissions=replace(cfg.permissions, servo_motion=True))
         return run_self_check(cfg, home=not args.no_home)
     return run_controller(cfg, args.duration)
 

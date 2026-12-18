@@ -1,0 +1,42 @@
+# BeeGuard controller service (PREPARED, NOT INSTALLED).
+# Do not enable autostart before the supervised safety tests (CLAUDE.md).
+#
+# Protection layers:
+#   1. In-process: relay max_on_s, relay watchdog thread, heartbeat, controller timeouts.
+#   2. systemd watchdog (this file): the control loop sends WATCHDOG=1 only after a
+#      completed tick. If the loop hangs, systemd kills the process (SIGABRT) and
+#      ExecStopPost drives both relay inputs HIGH (= OFF) with pinctrl, i.e. from a
+#      separate process that does not depend on the hung Python interpreter.
+#   3. Hardware watchdog (deploy/systemd/watchdog.conf): if systemd itself hangs,
+#      the BCM2835 watchdog resets the Pi. During/after reset the GPIO state is the
+#      boot default -> deploy/boot/config.txt.snippet and the physical relay wiring
+#      (K2, possible pull-ups) decide the relay state. NOT verified yet.
+# None of these replaces a fuse and a physically verified fail-safe.
+
+[Unit]
+Description=BeeGuard hive protection controller
+After=local-fs.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=busra
+Group=gpio
+WorkingDirectory=/home/busra/BeeGuard
+ExecStartPre=/home/busra/BeeGuard/deploy/relays-off.sh
+ExecStart=/home/busra/beeguard-env/bin/python main.py --config configs/site.toml
+ExecStopPost=/home/busra/BeeGuard/deploy/relays-off.sh
+# Watchdog becomes active after READY=1 (model warm-up can take long on a Pi 4).
+TimeoutStartSec=300
+WatchdogSec=5
+WatchdogSignal=SIGABRT
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=15
+# Welfare limits (hourly cap, cooldown) persist in state/ across restarts (audit O2).
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 4 tamamlandı (çok hedefli takip, kapalı çevrimli pan-tilt yönelme, sınırlı yeniden arama, yapılandırılmış durum olayları).**
+> **Durum: Aşama 4 tamamlandı ve teknik denetimdeki yazılımsal bulgular düzeltildi (19 Aralık 2026). Aşama 5 (fiziksel testler) kullanıcı onayı bekliyor.**
 >
 > - Yazılım yalnızca Windows üzerinde mock backend'ler, kapalı çevrim simülasyonu ve gerçek model çıkarımıyla test edildi.
 > - Raspberry Pi üzerinde henüz çalıştırılmadı.
@@ -31,7 +31,9 @@ core/
   faults.py             Geçici hata sayacı (pencere aşılırsa FAULT)
   events.py             JSON Lines olay kaydı (bloklamayan yazıcı thread'i)
   aiming.py             Kamera geometrisi, gecikme telafisi, kapalı çevrimli yönelme, yeniden arama
-  telemetry.py          Yapılandırılmış durum olayı (şema beeguard.status/1)
+  telemetry.py          Durum mesajı (şema beeguard.status/2) ve sınırlı outbox
+  persist.py            Kalıcı durum dosyası (aktivasyon geçmişi, cooldown)
+  sdnotify.py           systemd READY/WATCHDOG/STOPPING bildirimi (bağımlılıksız)
   runtime.py            Config → donanım + vision + kayıt + controller
 vision/
   types.py              Detection, Frame, DetectorOutput, VisionResult
@@ -45,6 +47,9 @@ tools/
   evaluate.py           YOLO formatlı klasörde çevrimdışı algılama kontrolü
   sysmon.py             Sistem kaynak örnekleyici
 configs/wildlife.toml   Model, sınıf eşleme ve tür politikaları overlay'i
+deploy/                 systemd servisi, watchdog, röle-kapat betiği, boot ayarı (HAZIRLANDI, UYGULANMADI)
+docs/telemetry/         status.schema.json (mobil uygulama için JSON Schema)
+docs/detection_todo.md  Algılama yapılacaklar listesi (yeniden eğitim yok)
 tests/                  Donanımsız unit, controller ve gerçek zamanlı entegrasyon testleri
 tests/physical/         Opt-in fiziksel testler (--run-physical)
 models/, logs/          Depoya eklenmez (.gitignore)
@@ -225,13 +230,14 @@ Mekanik sınırlar korunur: servolar 360° dönemez ve mevcut sınır ±15°'dir
 
 - Hedefe nişan alınmış olmalı ve hedef ulaşılabilir olmalı.
 - Caydırma sırasında takip devam eder. `max_off_target_s` (1 sn) boyunca nişan kaybedilirse çıkışlar kapanır.
-- İnsan görünürken platform **hareket etmez** (`freeze_on_human`).
+- **İnsan kilidi:** Bir insan algılandığında, durum geçişleri dahil hiçbir otomatik hareket (nişan alma, arama, merkeze dönüş) yapılmaz. Kilit ancak iki koşul birlikte sağlandığında açılır: son insan görülmesinin üzerinden `human_hold_s` süresi geçmiş olmalı ve art arda `human_clear_frames` kadar insansız kare görülmüş olmalı. İnsan modeli etkinse bu kareler ayrıca insan kontrolünden geçmiş olmalıdır. Merkeze dönüş o zamana kadar ertelenir.
 
 **Hedef kaybı:**
 
 - **TRACKING sırasında** kaybolursa sınırlı yeniden arama yapılır (`[search]`): önce `hold_s` süresince bekler, sonra hedefin son tahmini hareket yönünde en fazla `speed_dps` hızla ve son konumdan en fazla `max_offset_deg` uzağa kadar arar; `timeout_s` sonunda durur. Arama sırasında çıkışlar her zaman kapalıdır.
 - **Caydırma sırasında** kaybolursa çıkışlar kapanır ve sistem COOLDOWN'a geçer. Hayvan kovalanmaz.
-- IDLE ve COOLDOWN durumlarında platform hız sınırlı olarak merkeze döner (`home_on_idle`).
+- IDLE ve COOLDOWN durumlarında platform hız sınırlı olarak merkeze döner (`home_on_idle`), ama yalnızca hareket izni varsa ve insan kilidi yoksa.
+- **"Nişan alındı" sayılması için** gereken kareler, platform dururken çekilmiş olmalıdır. Bu kontrol, karenin yakalandığı andaki pozisyonu `aiming.servo_lag_s` kadar geriden okur. Böylece gecikmeli servo hâlâ dönerken çekilmiş bir kare nişanı kanıtlamış sayılmaz (denetim Y3).
 
 **Kalibrasyon (Aşama 5'te, gözetim altında yapılacak):**
 
@@ -251,22 +257,45 @@ Kalibrasyon hataları test edildi:
 
 Takip sırasında saniyede bir (`events.telemetry_interval_s`) bir `status` olayı yazılır. Aynı bilgi `target_confirmed`, `deterrence_started` ve `target_lost` olaylarında da yer alır.
 
+Şema `beeguard.status/2`; tam tanımı JSON Schema olarak `docs/telemetry/status.schema.json` dosyasında:
+
 ```json
-{"schema": "beeguard.status/1", "state": "DETERRENCE", "live_actuators": false,
+{"schema": "beeguard.status/2", "seq": 42, "device_id": "beeguard-prototype", "boot_id": "…",
+ "mono": 1234.5, "wall": "2026-12-19T09:00:00.000+00:00", "clock_synced": true,
+ "state": "DETERRENCE", "live_actuators": false,
  "target": {"track_id": 3, "label": "wild_boar", "confidence": 0.91,
             "center": [0.51, 0.49], "bbox": [...], "visible": true},
  "tracks": 1,
  "aim": {"error_deg": [0.4, -0.2], "aimed": true, "moving": false, "out_of_reach": false},
- "servo": {"pan_deg": 8.2, "tilt_deg": -3.1, "pan_target_deg": 8.2, "tilt_target_deg": -3.1, "fault": null},
- "deterrence": {"light": true, "siren": true, "light_remaining_s": 3.2,
-                "siren_remaining_s": 1.2, "relay_fault": null},
+ "servo": {"pan_deg": 8.2, "tilt_deg": -3.1, "pan_target_deg": 8.2, "tilt_target_deg": -3.1,
+           "motion_permitted": true, "human_lock": false, "fault": null},
+ "deterrence": {"light": true, "siren": true, "light_remaining_s": 3.2, "siren_remaining_s": 1.2,
+                "light_permitted": true, "siren_permitted": true, "relay_fault": null},
+ "health": {"relays": {"ok": true, "summary": "ok"}, "pir": {...}, "pan_tilt": {...}, "vision": {...}},
  "fault": null}
 ```
 
-Yeni olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched`, `search_started`, `search_finished`. Ağ entegrasyonu (MQTT, LoRaWAN, uygulama) henüz yok.
+- **Outbox:** Mesajlar ayrıca sınırlı bir `TelemetryOutbox`'a yazılır. Kuyruk doluysa en eski mesaj düşürülür ve her mesaj artan bir `seq` alır. İleride ağ köprüsü yalnızca bu kuyruğu boşaltacak.
+- **Zaman damgaları:** `wall` yalnızca `clock_synced` true iken güvenilirdir, çünkü Pi'de RTC yok. Sıralama için `seq`, `mono` ve `boot_id` kullanılmalıdır.
+- **Gizlilik:** Mesajlarda görüntü ve insan konumu yer almaz.
+
+Olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched`, `search_started`, `search_finished`, `human_lock_engaged`, `human_lock_released`, `health_alert`, `health_recovered`, `pir_recheck`, `servo_motion_not_permitted`. Ağ entegrasyonu (MQTT, LoRaWAN, uygulama) henüz yok.
 
 ## Güvenlik mekanizmaları (yazılım)
 
+- **Gerçek donanım izinleri (`[permissions]`):** Mock ve dry-run'da her şey simüle edildiği için bu izinler yalnızca gerçek donanımda geçerlidir. Her biri ayrıdır ve varsayılan olarak kapalıdır.
+  - `servo_motion`: otonom servo hareketi. İzin yoksa servolara hiç komut gitmez; açılıştaki merkezleme de dahil. `python main.py --check` gerçek donanımda servoları yalnızca `--home` ile merkezler.
+  - `light`: otomatik projektör.
+  - `siren`: otomatik siren. Ayrıca `vision.human_detection_validated` ve `permissions.siren_environment_validated` gerekir, çünkü siren her yöne ses yayar ama kamera yalnızca kendi görüş açısını görür.
+- **Periyodik sağlık kontrolü (`controller.health_check_s`):** röle watchdog thread'i, servo, PIR ve vision.
+  - Vision kontrolü takılmayı da tespit eder. Kamera ayrıca boştayken periyodik olarak yoklanır (`vision.idle_probe_s`).
+  - Röle, servo veya vision arızası FAULT'a geçirir. Takılı kalmış bir PIR yalnızca `health_alert` olayı üretir.
+- **Kalıcı sınırlar:** Saatlik aktivasyon sınırı ve cooldown `state/beeguard_state.json` dosyasında saklanır; programı yeniden başlatmak bu sınırları atlatmaz. Durum dosyası bozuksa sistem ihtiyatlı davranır ve cooldown uygular.
+- **PIR:**
+  - Tekrarlanan PIR olayları uyanık kalma süresini en fazla `controller.max_detecting_s`'e kadar uzatabilir.
+  - Cooldown bittiğinde PIR hâlâ HIGH ise sistem bir kez daha bakar (`recheck_after_cooldown`).
+- **Log sınırları:** Log dosyası `events.max_file_mb` boyutunu aşınca döndürülür. Toplam boyut `max_total_mb`, saklama süresi `retention_days` ile sınırlıdır.
+- **systemd ve donanım watchdog'u:** `deploy/README.md` dosyasına bakın (hazırlandı, uygulanmadı).
 - **Röle (tek sahip: `RelayBoard`)**
   - Active-low dönüşümü tek bir yerde yapılır.
   - Pin, ilk sahiplenildiği anda HIGH (OFF) seviyesine çekilir.
@@ -297,7 +326,7 @@ Yeni olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_swi
 
 ### Yazılımın garanti **edemediği** durumlar
 
-- **Watchdog yazılımsaldır.** Çekirdek veya işletim sistemi kilitlenmesine, sürecin `kill -9` ile öldürülmesine ve güç kaybına karşı koruma sağlamaz.
+- **Süreç içindeki watchdog yazılımsaldır.** systemd watchdog'u ve `ExecStopPost` ile çalışan `relays-off.sh` betiği, ayrıca donanım watchdog'u için dosyalar hazırlandı ama **uygulanmadı ve doğrulanmadı** (`deploy/README.md`). Güç kaybına ve reset sonrası GPIO durumuna karşı koruma fiziksel doğrulama gerektiriyor (K2).
 - **Boot sırasındaki pin durumu.** Pi açılırken GPIO17/22 varsayılan olarak giriş ve pull-down durumundadır. Boot güvenliği (`gpio=17,22=op,dh`) kabul edildi, ama henüz uygulanmadı.
 - **Süreç kapandığında pin durumu.** Süreç sonlandığında pinler serbest kalır ve çekirdek bunları giriş moduna döndürebilir.
 - **Sigorta ve kontaklar.** Uygun sigorta ve röle kontak kapasitesi fiziksel olarak doğrulanmalıdır.
@@ -309,6 +338,16 @@ python -m pytest tests/physical --run-physical -s
 ```
 
 Gerçek model testleri (`-m model`) model dosyaları ve Ultralytics kuruluysa otomatik olarak çalışır, yoksa atlanır. Yalnızca model gerektirmeyen testleri çalıştırmak için: `python -m pytest -m "not model"`.
+
+**Test kapsamı:**
+
+```bash
+python -m coverage run --branch --source=config,main,hardware,core,vision,tools -m pytest -q
+python -m coverage report
+```
+
+- **Zaman eşikleri:** Yavaş veya yüklü makinelerde, örneğin Pi'de, gerçek zamanlı test eşikleri `BEEGUARD_TEST_TIME_SCALE=3` ortam değişkeniyle ölçeklenebilir.
+- **Python 3.11 doğrulaması:** Testler Windows'ta Python 3.11 (numpy 1.26 ve 2.x) ve 3.14 ile çalıştırıldı.
 
 Şu anda yalnızca **salt okunur** bir PIR testi var (GPIO27 okunur, hiçbir çıkış sürülmez). Fiziksel testleri yalnızca Pi üzerinde ve kullanıcı gözetiminde çalıştırın.
 

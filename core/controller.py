@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from enum import Enum
 from typing import Any
 
@@ -37,10 +38,12 @@ from core.aiming import AimController, PoseHistory, SearchPlanner
 from core.deterrence import DeterrenceSession
 from core.events import EventRecorder
 from core.faults import TransientErrorTracker
+from core.persist import StateStore
+from core.sdnotify import SystemdNotifier
 from core.policy import Candidate, DeterrencePolicy, FrameAssessment, TargetConfirmer, assess_result
-from core.telemetry import build_status
+from core.telemetry import TelemetryOutbox, build_status
 from hardware.factory import Hardware
-from hardware.interfaces import DEFAULT_CLOCK, Clock, HardwareError, MotionEvent
+from hardware.interfaces import DEFAULT_CLOCK, Clock, HardwareError, HealthStatus, MotionEvent
 from hardware.relay import RelayError
 from hardware.servo import ServoError
 from vision.tracking import TargetTracker, Track
@@ -106,6 +109,10 @@ class Controller:
         *,
         aiming_calibrated: bool | None = None,
         clock: Clock = DEFAULT_CLOCK,
+        wall_clock: Clock = time.time,
+        state_store: StateStore | None = None,
+        outbox: TelemetryOutbox | None = None,
+        notifier: SystemdNotifier | None = None,
     ) -> None:
         self._cfg = cfg
         self._hw = hardware
@@ -113,7 +120,11 @@ class Controller:
         self._rec = recorder
         self._clock = clock
         calibrated = cfg.aiming.calibrated if aiming_calibrated is None else aiming_calibrated
-        self._policy = DeterrencePolicy(cfg, aiming_calibrated=calibrated, clock=clock)
+        self._policy = DeterrencePolicy(
+            cfg, aiming_calibrated=calibrated, clock=clock, wall_clock=wall_clock, store=state_store
+        )
+        self.outbox = outbox if outbox is not None else TelemetryOutbox(cfg.telemetry.outbox_size)
+        self._notifier = notifier if notifier is not None else SystemdNotifier(env={})
         self._tracker = TargetTracker(
             cfg.tracking,
             aim_point=(cfg.aiming.aim_x, cfg.aiming.aim_y),
@@ -126,6 +137,19 @@ class Controller:
         self._target_track_id: int | None = None
         self._aim_reported: tuple[bool, bool] = (False, False)  # (aimed, out_of_reach)
         self._next_status = 0.0
+        # Human lock (Y1): no automatic platform motion while a human is or was
+        # recently visible; released only by fresh human-free frames.
+        self._human_lock = False
+        self._human_seen_at: float | None = None
+        self._human_clear_frames = 0
+        self._home_pending = False
+        # Health (Y6), PIR re-check / wake cap (O3), motion compensation (O7)
+        self._next_health = 0.0
+        self._health: dict[str, HealthStatus] = {}
+        self._health_alerts: dict[str, bool] = {}
+        self._recheck_pending = False
+        self._detect_started = 0.0
+        self._last_frame_pose: tuple[float, float] | None = None
         self._confirmer = TargetConfirmer(cfg.vision.confirm_frames, cfg.vision.max_missed_frames)
         self._errors = TransientErrorTracker(
             cfg.controller.max_transient_errors, cfg.controller.transient_window_s, clock
@@ -187,6 +211,8 @@ class Controller:
     def status(self) -> dict[str, Any]:
         """Structured status (schema ``beeguard.status/1``), see core/telemetry.py."""
         return build_status(
+            device_id=self._cfg.telemetry.device_id,
+            mono=self._clock(),
             state=self._state.value,
             track=self._tracker.selected if self._state.value in ACTIVE_STATES else None,
             aim=self._aimer.last,
@@ -195,7 +221,15 @@ class Controller:
             fault=self._fault_reason,
             tracks=len(self._tracker.tracks),
             live=self._cfg.actuators_live,
+            motion_permitted=self._hw.motion_permitted,
+            human_lock=self._human_lock,
+            outputs_permitted=self._policy.outputs_permitted(),
+            health=self._health,
         )
+
+    @property
+    def human_lock(self) -> bool:
+        return self._human_lock
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -231,7 +265,14 @@ class Controller:
         self._entered_at = self._clock()
         self._record_pose(self._entered_at)
         self._vision.set_active(False)
-        self._vision.start()
+        try:
+            self._vision.start()  # opens the camera now: faults surface at startup (Y7)
+        except Exception as exc:
+            self._critical(f"vision start failed: {exc}")
+            return
+        if not self._hw.motion_permitted:
+            self._rec.record("servo_motion_not_permitted",
+                             reason="permissions.servo_motion is false on real hardware")
         unhealthy = {n: s.summary for n, s in self._hw.health().items() if not s.ok}
         if unhealthy:
             self._critical(f"startup health check failed: {unhealthy}")
@@ -256,9 +297,14 @@ class Controller:
                 return
             now = self._clock()
             self._check_vision_worker(now)
+            self._periodic_health(now)
+            if self._state is State.FAULT:
+                return
             motion = self._poll_motion()
-            self._hw.pan_tilt.update()
+            if self._hw.motion_permitted:
+                self._hw.pan_tilt.update()
             self._record_pose(now)
+            self._maybe_home()
             result = self._take_new_result()
             handler = {
                 State.IDLE: self._on_idle,
@@ -307,9 +353,12 @@ class Controller:
         try:
             if not self._started:
                 self.start()
+            self._notifier.ready()
             while not self._stop.is_set() and self._state is not State.SHUTDOWN:
                 t0 = self._clock()
                 self.tick()
+                # Only a completed tick feeds the systemd watchdog (K1).
+                self._notifier.watchdog()
                 if max_duration_s is not None and self._clock() - started >= max_duration_s:
                     break
                 elapsed = self._clock() - t0
@@ -324,6 +373,7 @@ class Controller:
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        self._notifier.stopping()
         prev = self._state
         self._state = State.SHUTDOWN
         was_running = self._session.running
@@ -345,11 +395,20 @@ class Controller:
 
     def _on_idle(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
         if motion is not None:
+            self._recheck_pending = False
             self._transition(State.DETECTING, f"motion from {motion.source}")
+        elif self._recheck_pending:
+            # O3: a PIR that stays HIGH produces no new edge; look once more.
+            self._recheck_pending = False
+            self._rec.record("pir_recheck", reason="PIR still active after cooldown")
+            self._transition(State.DETECTING, "PIR still active after cooldown")
 
     def _on_detecting(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
-        if motion is not None:
-            self._detect_deadline = now + self._cfg.controller.detecting_timeout_s
+        if motion is not None:  # extend, but never beyond max_detecting_s (O3)
+            self._detect_deadline = min(
+                now + self._cfg.controller.detecting_timeout_s,
+                self._detect_started + self._cfg.controller.max_detecting_s,
+            )
         status = self._vision_status(now)
         if status is VisionStatus.UNRELIABLE:
             self._transition(State.IDLE, "camera unreliable")
@@ -461,7 +520,7 @@ class Controller:
             self._end_deterrence("lost aim on target")
             return
         if self._session.finished():
-            self._end_deterrence("completed")
+            self._end_deterrence(self._session.outcome())
 
     def _on_cooldown(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
         if motion is not None:
@@ -523,7 +582,10 @@ class Controller:
         log.info("state %s -> %s (%s)", src.value, dst.value, reason)
 
         if dst is State.DETECTING:
+            self._home_pending = False  # aiming takes over
             if src is State.IDLE:
+                self._detect_started = now
+                self._last_frame_pose = None
                 self._vision_active_since = now
                 self._last_ok_at = None
                 self._last_alive_at = None
@@ -553,10 +615,16 @@ class Controller:
             self._aim_track_id = None
             self._aim_reported = (False, False)
             self._search.stop()
+            self._last_frame_pose = None
             if dst is not State.FAULT and self._cfg.aiming.home_on_idle:
-                self._aimer.home()
+                self._home_pending = True  # executed only when motion is allowed (Y1)
+                self._maybe_home()
             if dst is State.COOLDOWN:
                 self._suppressed_motion = 0
+                self._policy.note_cooldown(self._cfg.controller.cooldown_s)
+            if (dst is State.IDLE and src is State.COOLDOWN
+                    and self._cfg.controller.recheck_after_cooldown and self._hw.pir.active):
+                self._recheck_pending = True
             if dst is State.IDLE and src is State.COOLDOWN and self._suppressed_motion:
                 self._rec.record("motion_suppressed_in_cooldown", count=self._suppressed_motion)
 
@@ -567,14 +635,64 @@ class Controller:
         if pan is not None and tilt is not None:
             self._poses.record(now, pan, tilt)
 
+    def _motion_allowed(self) -> bool:
+        """Automatic platform motion: permitted on this hardware and no human lock."""
+        return self._hw.motion_permitted and not self._human_lock
+
+    def _maybe_home(self) -> None:
+        if self._home_pending and self._motion_allowed() and self._hw.pan_tilt.fault_reason is None:
+            self._home_pending = False
+            self._aimer.home()
+
+    def _update_human_lock(self, now: float, result: VisionResult, assessment: FrameAssessment) -> None:
+        block = assessment.block_reason or ""
+        if block.startswith("human:"):
+            if not self._human_lock:
+                self._rec.record("human_lock_engaged", state=self._state.value)
+            self._human_lock = True
+            self._human_seen_at = now
+            self._human_clear_frames = 0
+            if self._hw.motion_permitted and self._hw.pan_tilt.fault_reason is None:
+                self._aimer.hold()  # stop where we are
+            self._search.stop()
+            return
+        if not self._human_lock:
+            return
+        if self._require_human_check and not result.human_checked:
+            return  # an unchecked frame proves nothing
+        self._human_clear_frames += 1
+        a = self._cfg.aiming
+        if (self._human_clear_frames >= a.human_clear_frames
+                and self._human_seen_at is not None and now - self._human_seen_at >= a.human_hold_s):
+            self._human_lock = False
+            self._rec.record("human_lock_released", clear_frames=self._human_clear_frames)
+
+    def _stationary_since(self, pose_at_capture: tuple[float, float]) -> bool:
+        """True if the platform has not moved since the frame was captured (incl. servo lag)."""
+        pt = self._hw.pan_tilt
+        if not pt.is_settled:
+            return False
+        cur = (pt.pan.current_logical, pt.tilt.current_logical)
+        if cur[0] is None or cur[1] is None:
+            return False
+        return max(abs(cur[0] - pose_at_capture[0]), abs(cur[1] - pose_at_capture[1])) < 0.05
+
+    def _frame_shift(self, result: VisionResult) -> tuple[float, float]:
+        """Expected image shift caused by platform motion since the previous frame (O7)."""
+        pose = self._poses.at(result.captured_at - self._cfg.aiming.servo_lag_s)
+        previous, self._last_frame_pose = self._last_frame_pose, pose
+        if pose is None or previous is None:
+            return (0.0, 0.0)
+        a = self._cfg.aiming
+        return (-a.pan_sign * (pose[0] - previous[0]) / a.hfov_deg,
+                a.tilt_sign * (pose[1] - previous[1]) / a.vfov_deg)
+
     def _follow(self, now: float, result: VisionResult, assessment: FrameAssessment) -> Track | None:
         """Update tracks and aim at the selected one (closed loop)."""
-        track = self._tracker.update(assessment.candidates, now)
-        block = assessment.block_reason or ""
-        if block.startswith("human:") and self._cfg.aiming.freeze_on_human:
-            self._aimer.hold()  # never move the platform while a human is visible
-            self._search.stop()
-            return track
+        track = self._tracker.update(assessment.candidates, now, self._frame_shift(result))
+        self._update_human_lock(now, result, assessment)
+        if self._human_lock:
+            return track  # never move the platform while a human is or was just visible
         if track is None or not track.matched:
             return track
         if track.track_id != self._aim_track_id:
@@ -583,11 +701,13 @@ class Controller:
             self._aim_track_id = track.track_id
         if now - result.captured_at > self._cfg.aiming.max_pose_lag_s:
             return track  # too old to compensate for platform motion
-        pose = self._poses.at(result.captured_at)
+        # Y3: the real servo lags the command; use the pose it had at capture time.
+        pose = self._poses.at(result.captured_at - self._cfg.aiming.servo_lag_s)
         if pose is None:
             return track
         self._search.stop()
-        aim = self._aimer.update(track.center, result.captured_at, pose, now)
+        aim = self._aimer.update(track.center, result.captured_at, pose, now,
+                                 move=self._motion_allowed(), stationary=self._stationary_since(pose))
         reported = (aim.aimed, aim.out_of_reach)
         if reported != self._aim_reported:
             if aim.aimed and not self._aim_reported[0]:
@@ -621,6 +741,10 @@ class Controller:
     def _step_search(self, now: float, track: Track | None) -> None:
         if not self._search.active or (track is not None and track.matched):
             return
+        if not self._motion_allowed():
+            self._search.stop()
+            self._rec.record("search_finished", found=False, reason="motion not allowed")
+            return
         target = self._search.target(now)
         if target is None:
             self._rec.record("search_finished", found=False)
@@ -633,7 +757,28 @@ class Controller:
         if self._state.value not in ACTIVE_STATES or now < self._next_status:
             return
         self._next_status = now + self._cfg.events.telemetry_interval_s
-        self._rec.record("status", **self.status())
+        msg = self.outbox.publish(self.status())
+        self._rec.record("status", **msg)
+
+    def _periodic_health(self, now: float) -> None:
+        """Y6: periodic hardware + software health; alerts are edge-triggered."""
+        if now < self._next_health:
+            return
+        self._next_health = now + self._cfg.controller.health_check_s
+        health = dict(self._hw.health())
+        health["vision"] = self._vision.health()
+        self._health = health
+        for name, status in health.items():
+            was_alert = self._health_alerts.get(name, False)
+            if not status.ok and not was_alert:
+                self._rec.record("health_alert", component=name, summary=status.summary)
+            elif status.ok and was_alert:
+                self._rec.record("health_recovered", component=name)
+            self._health_alerts[name] = not status.ok
+        critical = [n for n in ("relays", "pan_tilt", "vision") if not health[n].ok]
+        if critical:
+            self._critical("periodic health check failed: "
+                           + "; ".join(f"{n}: {health[n].summary}" for n in critical))
 
     def _poll_motion(self) -> MotionEvent | None:
         try:

@@ -13,6 +13,12 @@ track is *selected* as the target:
   the best visible track is taken over;
 * while ``locked`` (during deterrence) the selection never changes.
 
+Association is by position (``cross_label``): the same animal may flicker
+between labels (e.g. marten/badger); the track label is the
+confidence-weighted majority vote. Before associating, track centers are
+shifted by the platform motion between the two frames (``shift``), so a
+turning camera does not break tracks at low frame rates.
+
 Coordinates are image coordinates; because the camera moves with the
 pan-tilt platform they are only compared between consecutive frames.
 """
@@ -21,7 +27,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import SpeciesPolicy, TrackingConfig
 from core.policy import Candidate
@@ -40,6 +46,8 @@ class Track:
     hits: int = 1
     misses: int = 0  # consecutive updates without a match
     matched: bool = True  # matched in the latest update
+    votes: dict[str, float] = field(default_factory=dict)
+    policies: dict[str, SpeciesPolicy] = field(default_factory=dict)
 
     @property
     def area(self) -> float:
@@ -122,17 +130,29 @@ class TargetTracker:
         self.select(best.track_id)
         return best
 
-    def update(self, candidates: Sequence[Candidate], now: float) -> Track | None:
-        """Associate one frame of candidates; returns the selected track."""
+    def update(
+        self,
+        candidates: Sequence[Candidate],
+        now: float,
+        shift: tuple[float, float] = (0.0, 0.0),
+    ) -> Track | None:
+        """Associate one frame of candidates; returns the selected track.
+
+        ``shift`` is the expected image displacement caused by the platform
+        motion since the previous frame (normalized units).
+        """
+        use_shift = self._cfg.motion_compensation and shift != (0.0, 0.0)
         for t in self._tracks.values():
             t.matched = False
             t.misses += 1
+            if use_shift:
+                t.center = (t.center[0] + shift[0], t.center[1] + shift[1])
         unmatched = list(candidates)
         # Greedy nearest-neighbour association, most recently seen tracks first.
         for t in sorted(self._tracks.values(), key=lambda tr: tr.last_seen, reverse=True):
             best_i, best_d = None, self._cfg.assoc_max_dist
             for i, c in enumerate(unmatched):
-                if c.label != t.label:
+                if c.label != t.label and not self._cfg.cross_label:
                     continue
                 d = math.dist(_center(c.bbox), t.center)
                 if d <= best_d:
@@ -143,7 +163,8 @@ class TargetTracker:
             tid = self._next_id
             self._next_id += 1
             self._tracks[tid] = Track(
-                tid, c.label, c.policy, c.confidence, c.bbox, _center(c.bbox), now, now
+                tid, c.label, c.policy, c.confidence, c.bbox, _center(c.bbox), now, now,
+                votes={c.label: c.confidence}, policies={c.label: c.policy},
             )
         for tid in [tid for tid, t in self._tracks.items() if now - t.last_seen > self._cfg.max_age_s]:
             del self._tracks[tid]
@@ -159,6 +180,12 @@ class TargetTracker:
         t.bbox = c.bbox
         t.confidence = c.confidence
         t.last_seen = now
+        for label in t.votes:  # older evidence fades
+            t.votes[label] *= 0.8
+        t.votes[c.label] = t.votes.get(c.label, 0.0) + c.confidence
+        t.policies[c.label] = c.policy
+        t.label = max(t.votes, key=t.votes.__getitem__)
+        t.policy = t.policies[t.label]
         t.hits += 1
         t.misses = 0
         t.matched = True

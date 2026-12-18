@@ -19,10 +19,12 @@ Rules (all must hold before any deterrence):
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from dataclasses import dataclass
 
 from config import BeeGuardConfig, SpeciesPolicy, VisionConfig
+from core.persist import MemoryStateStore, StateStore
 from hardware.interfaces import DEFAULT_CLOCK, Clock
 from vision.types import Detection, VisionResult
 
@@ -130,18 +132,51 @@ class Decision:
     siren_s: float = 0.0
 
 
+HOUR_S = 3600.0
+
+
 class DeterrencePolicy:
+    """Deterrence permission, per output, with limits that survive restarts.
+
+    * Activations of the current run are counted on the monotonic clock.
+    * Activations and the cooldown end of previous runs come from the state
+      store (wall clock). Without an RTC the wall clock may jump; times in
+      the future are treated as "now" (conservative), and a carried-over
+      cooldown never exceeds ``controller.cooldown_s`` from startup.
+    * On real actuators each output needs its own permission; the siren
+      additionally needs validated human detection and a validated
+      surrounding (it is omnidirectional, the camera is not).
+    """
+
     def __init__(
         self,
         cfg: BeeGuardConfig,
         *,
         aiming_calibrated: bool = False,
         clock: Clock = DEFAULT_CLOCK,
+        wall_clock: Clock = time.time,
+        store: StateStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._aiming_calibrated = aiming_calibrated
         self._clock = clock
+        self._wall = wall_clock
+        self._store: StateStore = store if store is not None else MemoryStateStore()
         self._activations: deque[float] = deque()
+        state = self._store.load()
+        now_wall = self._wall()
+        self._previous: list[float] = []
+        for t in state.get("activations_wall", []):
+            if isinstance(t, (int, float)):
+                self._previous.append(min(float(t), now_wall))
+        cooldown = state.get("cooldown_until_wall")
+        self._carried_cooldown: float | None = None
+        if isinstance(cooldown, (int, float)) and cooldown > now_wall:
+            self._carried_cooldown = min(float(cooldown), now_wall + cfg.controller.cooldown_s)
+        if self._store.corrupt:  # unknown history: behave as if a deterrence just ended
+            self._carried_cooldown = now_wall + cfg.controller.cooldown_s
+
+    # ---- permissions ---------------------------------------------------------
 
     def live_blockers(self) -> list[str]:
         """Why deterrence may not run on real actuators (empty = allowed)."""
@@ -151,6 +186,30 @@ class DeterrencePolicy:
         if not self._aiming_calibrated:
             items.append("aiming not calibrated (Stage 4)")
         return items
+
+    def outputs_permitted(self) -> dict[str, bool]:
+        """Which outputs may be switched automatically (mock/dry-run: simulated, always)."""
+        if not self._cfg.actuators_live:
+            return {"light": True, "siren": True}
+        perms = self._cfg.permissions
+        return {
+            "light": perms.light,
+            "siren": (
+                perms.siren
+                and perms.siren_environment_validated
+                and self._cfg.vision.human_detection_validated
+            ),
+        }
+
+    # ---- decision ----------------------------------------------------------------
+
+    def _recent_count(self) -> int:
+        now = self._clock()
+        while self._activations and now - self._activations[0] > HOUR_S:
+            self._activations.popleft()
+        now_wall = self._wall()
+        previous = sum(1 for t in self._previous if now_wall - t <= HOUR_S)
+        return len(self._activations) + previous
 
     def decide(self, target: Candidate) -> Decision:
         cfg = self._cfg.deterrence
@@ -162,12 +221,36 @@ class DeterrencePolicy:
         blockers = self.live_blockers()
         if blockers:
             return Decision(False, "unvalidated on real hardware: " + ", ".join(blockers))
-        now = self._clock()
-        while self._activations and now - self._activations[0] > 3600.0:
-            self._activations.popleft()
-        if len(self._activations) >= cfg.max_activations_per_hour:
+        if self._carried_cooldown is not None and self._wall() < self._carried_cooldown:
+            return Decision(False, "cooldown carried over from a previous run")
+        if self._recent_count() >= cfg.max_activations_per_hour:
             return Decision(False, "hourly activation limit reached")
-        return Decision(True, "ok", light_s=policy.light_s, siren_s=policy.siren_s)
+        permitted = self.outputs_permitted()
+        light_s = policy.light_s if permitted["light"] else 0.0
+        siren_s = policy.siren_s if permitted["siren"] else 0.0
+        if light_s <= 0 and siren_s <= 0:
+            missing = [n for n, ok in permitted.items() if not ok]
+            return Decision(False, "no output permitted on real hardware: " + ", ".join(missing))
+        return Decision(True, "ok", light_s=light_s, siren_s=siren_s)
+
+    # ---- bookkeeping ---------------------------------------------------------------
 
     def record_activation(self) -> None:
         self._activations.append(self._clock())
+        self._persist(extra_activation=True)
+
+    def note_cooldown(self, seconds: float) -> None:
+        """Remember when the current cooldown ends (survives a restart)."""
+        self._persist(cooldown_until=self._wall() + seconds)
+
+    def _persist(self, *, extra_activation: bool = False, cooldown_until: float | None = None) -> None:
+        state = self._store.load() if not self._store.corrupt else {}
+        now_wall = self._wall()
+        acts = [t for t in state.get("activations_wall", [])
+                if isinstance(t, (int, float)) and now_wall - t <= HOUR_S]
+        if extra_activation:
+            acts.append(now_wall)
+        state["activations_wall"] = acts
+        if cooldown_until is not None:
+            state["cooldown_until_wall"] = cooldown_until
+        self._store.save(state)

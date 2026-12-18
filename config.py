@@ -104,6 +104,38 @@ class ControllerConfig:
     cooldown_s: float = 30.0
     max_transient_errors: int = 5
     transient_window_s: float = 60.0
+    max_detecting_s: float = 60.0  # absolute cap on one wake-up, even with repeated PIR events
+    health_check_s: float = 5.0  # periodic hardware/software health check
+    recheck_after_cooldown: bool = True  # PIR still HIGH when cooldown ends -> look again once
+
+
+@dataclass(frozen=True)
+class PermissionsConfig:
+    """Explicit opt-ins for REAL hardware (ignored for mock / dry-run actuators).
+
+    Each is independent: autonomous servo motion, automatic projector,
+    automatic siren. The siren additionally needs validated human detection
+    and a validated surrounding (the siren is omnidirectional, the camera is not).
+    """
+
+    servo_motion: bool = False
+    light: bool = False
+    siren: bool = False
+    siren_environment_validated: bool = False
+
+
+@dataclass(frozen=True)
+class PersistenceConfig:
+    """Small state file so welfare limits survive restarts (activations, cooldown)."""
+
+    enabled: bool = True
+    state_file: str = "state/beeguard_state.json"
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    device_id: str = "beeguard-prototype"
+    outbox_size: int = 200  # bounded queue for a future network bridge (drop-oldest)
 
 
 @dataclass(frozen=True)
@@ -117,6 +149,8 @@ class CameraConfig:
     sensor_height: int = 1232
     capture_timeout_s: float = 2.0
     camera_index: int = 0
+    tuning_file: str = "imx219_noir.json"  # libcamera tuning for the NoIR module ("" = default)
+    max_timestamp_age_s: float = 5.0  # sensor timestamps older than this are implausible
     validated: bool = False
 
 
@@ -191,6 +225,8 @@ class VisionConfig:
     detector: str = "none"
     inference_threads: int = 0  # torch CPU threads; 0 = library default
     warmup: bool = True  # run one dummy inference per model at startup
+    idle_probe_s: float = 30.0  # capture one frame this often while idle (0 = off)
+    stall_timeout_s: float = 10.0  # a capture+inference step longer than this = stalled worker
     camera: CameraConfig = field(default_factory=CameraConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
     images: ImagesConfig = field(default_factory=ImagesConfig)
@@ -226,6 +262,9 @@ class EventsConfig:
     store_images: bool = False
     store_human_images: bool = False
     telemetry_interval_s: float = 1.0
+    max_file_mb: float = 10.0  # rotate the current file beyond this size
+    max_total_mb: float = 200.0  # delete the oldest files beyond this total
+    retention_days: int = 30  # delete files older than this
 
 
 @dataclass(frozen=True)
@@ -241,6 +280,8 @@ class TrackingConfig:
     switch_margin: float = 0.25  # challenger must beat the current score by this fraction
     switch_hold_frames: int = 3  # ... on this many consecutive frames
     smoothing: float = 0.5  # EMA factor for the track center (1 = no smoothing)
+    cross_label: bool = True  # same animal may flicker between labels: associate by position
+    motion_compensation: bool = True  # shift tracks by the platform motion between frames
 
 
 @dataclass(frozen=True)
@@ -269,8 +310,11 @@ class AimingConfig:
     on_target_frames: int = 3  # ... on this many consecutive frames
     max_off_target_s: float = 1.0  # deterrence stops if aiming is lost this long
     max_pose_lag_s: float = 2.0  # older frames cannot be latency-compensated -> ignored
+    servo_lag_s: float = 0.0  # real servo lags the command by this much (measure in Stage 5)
     home_on_idle: bool = True
-    freeze_on_human: bool = True
+    freeze_on_human: bool = True  # kept for compatibility; motion is ALWAYS frozen for humans
+    human_hold_s: float = 5.0  # no automatic motion for this long after the last human ...
+    human_clear_frames: int = 3  # ... and until this many fresh frames show no human
 
 
 @dataclass(frozen=True)
@@ -295,6 +339,9 @@ class BeeGuardConfig:
     deterrence: DeterrenceConfig = field(default_factory=DeterrenceConfig)
     events: EventsConfig = field(default_factory=EventsConfig)
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
+    permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
+    persistence: PersistenceConfig = field(default_factory=PersistenceConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     aiming: AimingConfig = field(default_factory=AimingConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     source: str = field(default="<memory>", compare=False)
@@ -546,10 +593,15 @@ def _parse_controller(t: dict[str, Any]) -> ControllerConfig:
         cooldown_s=_take(t, "cooldown_s", float, w, d.cooldown_s),
         max_transient_errors=_take(t, "max_transient_errors", int, w, d.max_transient_errors),
         transient_window_s=_take(t, "transient_window_s", float, w, d.transient_window_s),
+        max_detecting_s=_take(t, "max_detecting_s", float, w, d.max_detecting_s),
+        health_check_s=_take(t, "health_check_s", float, w, d.health_check_s),
+        recheck_after_cooldown=_take(t, "recheck_after_cooldown", bool, w, d.recheck_after_cooldown),
     )
     _no_leftovers(t, w)
+    if cfg.max_detecting_s < cfg.detecting_timeout_s:
+        raise ConfigError("controller.max_detecting_s must be >= detecting_timeout_s")
     for name in ("loop_period_s", "detecting_timeout_s", "max_tracking_s", "target_lost_s",
-                 "transient_window_s"):
+                 "transient_window_s", "health_check_s"):
         _positive(getattr(cfg, name), f"controller.{name}")
     _positive(cfg.cooldown_s, "controller.cooldown_s", allow_zero=True)
     if cfg.max_transient_errors < 1:
@@ -654,6 +706,8 @@ def _parse_vision(t: dict[str, Any]) -> VisionConfig:
         detector=_take(t, "detector", str, w, d.detector),
         inference_threads=_take(t, "inference_threads", int, w, d.inference_threads),
         warmup=_take(t, "warmup", bool, w, d.warmup),
+        idle_probe_s=_take(t, "idle_probe_s", float, w, d.idle_probe_s),
+        stall_timeout_s=_take(t, "stall_timeout_s", float, w, d.stall_timeout_s),
         camera=camera,
         video=video,
         images=images,
@@ -666,6 +720,8 @@ def _parse_vision(t: dict[str, Any]) -> VisionConfig:
         raise ConfigError(f"vision.source must be one of {VALID_VISION_SOURCES}")
     if cfg.detector not in VALID_DETECTORS:
         raise ConfigError(f"vision.detector must be one of {VALID_DETECTORS}")
+    _positive(cfg.idle_probe_s, "vision.idle_probe_s", allow_zero=True)
+    _positive(cfg.stall_timeout_s, "vision.stall_timeout_s")
     if not 0 <= cfg.inference_threads <= 64:
         raise ConfigError("vision.inference_threads must be within 0..64 (0 = default)")
     if cfg.source == "video" and not video.path:
@@ -690,6 +746,7 @@ def _parse_vision(t: dict[str, Any]) -> VisionConfig:
 
 def _check_camera(c: CameraConfig) -> None:
     w = "vision.camera"
+    _positive(c.max_timestamp_age_s, f"{w}.max_timestamp_age_s")
     if not (64 <= c.width <= 3280 and 64 <= c.height <= 2464):
         raise ConfigError(f"{w}: width/height outside the IMX219 range")
     if not (c.sensor_width, c.sensor_height) in ((1640, 1232), (1920, 1080), (3280, 2464), (640, 480)):
@@ -760,13 +817,41 @@ def _parse_events(t: dict[str, Any]) -> EventsConfig:
         store_images=_take(t, "store_images", bool, w, d.store_images),
         store_human_images=_take(t, "store_human_images", bool, w, d.store_human_images),
         telemetry_interval_s=_take(t, "telemetry_interval_s", float, w, d.telemetry_interval_s),
+        max_file_mb=_take(t, "max_file_mb", float, w, d.max_file_mb),
+        max_total_mb=_take(t, "max_total_mb", float, w, d.max_total_mb),
+        retention_days=_take(t, "retention_days", int, w, d.retention_days),
     )
     _no_leftovers(t, w)
     _positive(cfg.telemetry_interval_s, "events.telemetry_interval_s")
+    _positive(cfg.max_file_mb, "events.max_file_mb")
+    if cfg.max_total_mb < cfg.max_file_mb:
+        raise ConfigError("events.max_total_mb must be >= events.max_file_mb")
+    if cfg.retention_days < 1:
+        raise ConfigError("events.retention_days must be >= 1")
     if cfg.max_queue < 10:
         raise ConfigError("events.max_queue must be >= 10")
     if cfg.store_images or cfg.store_human_images:
         raise ConfigError("events.store_images / store_human_images are not implemented yet")
+    return cfg
+
+
+def _parse_permissions(t: dict[str, Any]) -> PermissionsConfig:
+    return _parse_flat(t, PermissionsConfig, "permissions")
+
+
+def _parse_persistence(t: dict[str, Any]) -> PersistenceConfig:
+    cfg = _parse_flat(t, PersistenceConfig, "persistence")
+    if cfg.enabled and not cfg.state_file:
+        raise ConfigError("persistence.state_file is required when enabled")
+    return cfg
+
+
+def _parse_telemetry(t: dict[str, Any]) -> TelemetryConfig:
+    cfg = _parse_flat(t, TelemetryConfig, "telemetry")
+    if not cfg.device_id or len(cfg.device_id) > 64:
+        raise ConfigError("telemetry.device_id must be 1..64 characters")
+    if cfg.outbox_size < 1:
+        raise ConfigError("telemetry.outbox_size must be >= 1")
     return cfg
 
 
@@ -808,6 +893,13 @@ def _parse_aiming(t: dict[str, Any]) -> AimingConfig:
         raise ConfigError(f"{w}.on_target_frames must be >= 1")
     _positive(cfg.max_off_target_s, f"{w}.max_off_target_s")
     _positive(cfg.max_pose_lag_s, f"{w}.max_pose_lag_s")
+    if not 0.0 <= cfg.servo_lag_s <= 1.0:
+        raise ConfigError(f"{w}.servo_lag_s must be within 0..1 s")
+    _positive(cfg.human_hold_s, f"{w}.human_hold_s", allow_zero=True)
+    if cfg.human_clear_frames < 1:
+        raise ConfigError(f"{w}.human_clear_frames must be >= 1")
+    if not cfg.freeze_on_human:
+        raise ConfigError(f"{w}.freeze_on_human cannot be disabled (safety requirement)")
     return cfg
 
 
@@ -867,6 +959,10 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
             raise ConfigError("vision.human_model.gate_hold_s must be >= controller.target_lost_s")
     if cfg.aiming.max_off_target_s > cfg.deterrence.max_session_s:
         raise ConfigError("aiming.max_off_target_s must not exceed deterrence.max_session_s")
+    if (cfg.actuators_live or cfg.system.profile == "field") and cfg.relay.heartbeat_timeout_s <= 0:
+        raise ConfigError("relay.heartbeat_timeout_s must be > 0 on real actuators / field profile")
+    if cfg.aiming.human_hold_s < cfg.controller.target_lost_s:
+        raise ConfigError("aiming.human_hold_s must be >= controller.target_lost_s")
     if cfg.relay.heartbeat_timeout_s and cfg.relay.heartbeat_timeout_s < 2 * cfg.controller.loop_period_s:
         raise ConfigError("relay.heartbeat_timeout_s must be at least 2x controller.loop_period_s")
 
@@ -893,6 +989,9 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
         deterrence=_parse_deterrence(_table(raw, "deterrence", "")),
         events=_parse_events(_table(raw, "events", "")),
         tracking=_parse_tracking(_table(raw, "tracking", "")),
+        permissions=_parse_permissions(_table(raw, "permissions", "")),
+        persistence=_parse_persistence(_table(raw, "persistence", "")),
+        telemetry=_parse_telemetry(_table(raw, "telemetry", "")),
         aiming=_parse_aiming(_table(raw, "aiming", "")),
         search=_parse_search(_table(raw, "search", "")),
         source=source,
@@ -902,10 +1001,24 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
     return cfg
 
 
+REMOVE_KEY = "_remove"
+
+
 def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge ``overlay`` into a copy of ``base`` (tables merge, values replace)."""
+    """Recursively merge ``overlay`` into a copy of ``base`` (tables merge, values replace).
+
+    An overlay table may contain ``_remove = ["key", ...]`` to delete keys
+    inherited from earlier files at that level (e.g. a species).
+    """
     out = copy.deepcopy(base)
+    removals = overlay.get(REMOVE_KEY, [])
+    if not isinstance(removals, list) or not all(isinstance(k, str) for k in removals):
+        raise ConfigError(f"{REMOVE_KEY} must be a list of key names")
+    for key in removals:
+        out.pop(key, None)
     for key, value in overlay.items():
+        if key == REMOVE_KEY:
+            continue
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = deep_merge(out[key], value)
         else:

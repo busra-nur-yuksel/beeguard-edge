@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "beeguard.status/2",
+  "title": "BeeGuard status message",
+  "description": "Periodic device status (core/telemetry.py). Angles: logical degrees (0 = calibrated center). Image positions: normalized 0..1. 'wall' is only trustworthy when clock_synced is true (the Raspberry Pi has no RTC). No images or human positions are included.",
+  "type": "object",
+  "required": ["schema", "device_id", "boot_id", "mono", "wall", "clock_synced", "state",
+               "live_actuators", "target", "tracks", "aim", "servo", "deterrence", "health", "fault"],
+  "properties": {
+    "schema": {"const": "beeguard.status/2"},
+    "seq": {"type": "integer", "minimum": 1, "description": "added by TelemetryOutbox"},
+    "device_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "boot_id": {"type": "string"},
+    "mono": {"type": "number"},
+    "wall": {"type": "string"},
+    "clock_synced": {"type": ["boolean", "null"]},
+    "state": {"enum": ["IDLE", "DETECTING", "TRACKING", "DETERRENCE", "COOLDOWN", "FAULT", "SHUTDOWN"]},
+    "live_actuators": {"type": "boolean"},
+    "target": {
+      "type": ["object", "null"],
+      "required": ["track_id", "label", "confidence", "center", "bbox", "visible"],
+      "properties": {
+        "track_id": {"type": "integer"},
+        "label": {"type": "string"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "center": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "visible": {"type": "boolean"}
+      }
+    },
+    "tracks": {"type": "integer", "minimum": 0},
+    "aim": {
+      "type": ["object", "null"],
+      "required": ["error_deg", "aimed", "moving", "out_of_reach"],
+      "properties": {
+        "error_deg": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        "aimed": {"type": "boolean"},
+        "moving": {"type": "boolean"},
+        "out_of_reach": {"type": "boolean"}
+      }
+    },
+    "servo": {
+      "type": "object",
+      "required": ["pan_deg", "tilt_deg", "pan_target_deg", "tilt_target_deg", "motion_permitted",
+                   "human_lock", "fault"],
+      "properties": {
+        "pan_deg": {"type": ["number", "null"]},
+        "tilt_deg": {"type": ["number", "null"]},
+        "pan_target_deg": {"type": ["number", "null"]},
+        "tilt_target_deg": {"type": ["number", "null"]},
+        "motion_permitted": {"type": "boolean"},
+        "human_lock": {"type": "boolean"},
+        "fault": {"type": ["string", "null"]}
+      }
+    },
+    "deterrence": {
+      "type": "object",
+      "required": ["light", "siren", "light_remaining_s", "siren_remaining_s", "light_permitted",
+                   "siren_permitted", "relay_fault"],
+      "properties": {
+        "light": {"type": "boolean"},
+        "siren": {"type": "boolean"},
+        "light_remaining_s": {"type": "number"},
+        "siren_remaining_s": {"type": "number"},
+        "light_permitted": {"type": "boolean"},
+        "siren_permitted": {"type": "boolean"},
+        "relay_fault": {"type": ["string", "null"]}
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["ok", "summary"],
+        "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}}
+      }
+    },
+    "fault": {"type": ["string", "null"]}
+  }
+}

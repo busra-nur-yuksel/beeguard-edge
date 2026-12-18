@@ -79,6 +79,16 @@ class DeterrenceSession:
         # Outputs may already have been switched OFF by the relay watchdog.
         return not any(self._outputs[n].is_active for n in self._ends)
 
+    def outcome(self) -> str:
+        """Why a finished session ended: on plan, or cut early by relay protection (D2)."""
+        now = self._clock()
+        if self._deadline is not None and now >= self._deadline:
+            return "completed"
+        early = [n for n, end in self._ends.items() if now < end and not self._outputs[n].is_active]
+        if early:
+            return "outputs switched off early by relay protection: " + ", ".join(early)
+        return "completed"
+
     def stop(self, reason: str) -> list[str]:
         """Best-effort OFF of every output. Returns names that failed."""
         failed: list[str] = []

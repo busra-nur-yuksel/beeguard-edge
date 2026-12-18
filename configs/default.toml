@@ -91,6 +91,24 @@ target_lost_s = 1.5          # no qualifying detection this long -> target lost
 cooldown_s = 30.0            # PLACEHOLDER (animal welfare / bee stress not assessed)
 max_transient_errors = 5     # more than this within the window -> FAULT (manual reset)
 transient_window_s = 60.0
+max_detecting_s = 60.0       # hard cap of one wake-up, even with repeated PIR events
+health_check_s = 5.0         # periodic hardware + vision health check
+recheck_after_cooldown = true  # PIR still HIGH when cooldown ends -> look once more
+
+[permissions]                # REAL hardware only (mock/dry-run actuators are simulated)
+servo_motion = false         # autonomous pan-tilt motion (aim, search, homing)
+light = false                # automatic projector
+siren = false                # automatic siren; ALSO needs the two validations below
+siren_environment_validated = false  # siren is omnidirectional, the camera is not
+                                     # (and vision.human_detection_validated = true)
+
+[persistence]                # welfare limits survive restarts
+enabled = true
+state_file = "state/beeguard_state.json"
+
+[telemetry]                  # status messages for a future mobile app (no network yet)
+device_id = "beeguard-prototype"
+outbox_size = 200
 
 [vision]
 source = "mock"              # Stage 2: mock only; "camera" / "video" in Stage 3
@@ -105,6 +123,8 @@ human_detection_validated = false  # must be true before deterrence on real hard
 detector = "none"            # "none" | "yolo" (see configs/wildlife.toml)
 inference_threads = 0        # torch CPU threads, 0 = default. Pi 4: try 3 (one core left for control)
 warmup = true                # one dummy inference per model at startup (first call is slow)
+idle_probe_s = 30.0          # camera only: capture one frame this often while idle (0 = off)
+stall_timeout_s = 10.0       # a capture+inference step longer than this = stalled worker
 # source: "mock" | "camera" (Picamera2, needs system.mode = "real") | "video" | "images"
 
 [vision.camera]              # Raspberry Pi Camera Module 2 NoIR (IMX219) via Picamera2
@@ -115,6 +135,8 @@ sensor_width = 1640          # 2x2 binned mode keeps the full field of view
 sensor_height = 1232
 capture_timeout_s = 2.0      # "frame start timeout" -> error result, never a hang
 camera_index = 0
+tuning_file = "imx219_noir.json"  # libcamera tuning for the NoIR module ("" = default)
+max_timestamp_age_s = 5.0    # older sensor timestamps are implausible -> frame rejected
 validated = false
 
 [vision.video]               # recorded video file (development / benchmarks)
@@ -169,7 +191,10 @@ directory = "logs"           # JSON Lines, one file per day; never committed
 max_queue = 1000             # events dropped (and counted) if the writer falls behind
 store_images = false         # not implemented; no images are stored
 store_human_images = false   # human images are never stored by default
-telemetry_interval_s = 1.0   # periodic "status" event while active (mobile-app ready schema)
+telemetry_interval_s = 1.0   # periodic "status" event while active (schema beeguard.status/2)
+max_file_mb = 10.0           # rotate the current log file beyond this size
+max_total_mb = 200.0         # delete the oldest log files beyond this total
+retention_days = 30          # delete log files older than this
 
 # ---------------------------------------------------------------------------
 # Stage 4: target tracking, closed-loop aiming, bounded re-search
@@ -188,6 +213,8 @@ weight_center = 0.5          # and closeness to the aim point (less servo motion
 switch_margin = 0.25         # a challenger must score 25 % higher ...
 switch_hold_frames = 3       # ... on 3 consecutive frames (no target ping-pong)
 smoothing = 0.5              # EMA factor on the track center (1 = none)
+cross_label = true           # associate by position: the same animal may flicker between labels
+motion_compensation = true   # shift tracks by the platform motion between frames
 
 [aiming]
 enabled = true
@@ -207,8 +234,11 @@ on_target_deg = 3.0          # aimed when error < this ...
 on_target_frames = 3         # ... on 3 consecutive frames; no deterrence before
 max_off_target_s = 1.0       # deterrence stops if aiming is lost this long
 max_pose_lag_s = 2.0         # frames older than this are not used for aiming
+servo_lag_s = 0.0            # real servo lags the command by this much (MEASURE in Stage 5)
 home_on_idle = true          # return to center (rate-limited) in IDLE / COOLDOWN
-freeze_on_human = true       # never move the platform while a human is visible
+freeze_on_human = true       # cannot be disabled: no automatic motion while a human is visible
+human_hold_s = 5.0           # ... and for this long after the last human detection,
+human_clear_frames = 3       # ... and until this many fresh frames show no human
 
 [search]                     # only after losing a target BEFORE deterrence
 enabled = true

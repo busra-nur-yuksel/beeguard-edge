@@ -20,7 +20,7 @@ from vision.camera import MockFrameSource
 from vision.detector import ScriptedDetector
 from vision.worker import VisionWorker
 
-from .helpers import BOAR, HUMAN, det, sim_cfg
+from .helpers import BOAR, HUMAN, TIME_SCALE, det, sim_cfg
 
 FAST = {
     "pir": {"debounce_s": 0.0, "min_event_interval_s": 0.5},
@@ -105,7 +105,7 @@ def test_end_to_end_deterrence_cycle(tmp_path) -> None:  # type: ignore[no-untyp
         s.motion()
         assert wait_for(lambda: s.ctrl.state is State.DETERRENCE)
         assert s.out("light").level is False
-        assert wait_for(lambda: s.ctrl.state is State.COOLDOWN, timeout=4.0)
+        assert wait_for(lambda: s.ctrl.state is State.COOLDOWN, timeout=4.0 * TIME_SCALE)
         assert s.outputs_off()
         assert wait_for(lambda: s.ctrl.state is State.IDLE)
     finally:
@@ -134,8 +134,8 @@ def test_hung_inference_does_not_block_loop_and_switches_off(system) -> None:  #
     assert wait_for(lambda: system.ctrl.state is State.DETERRENCE)
     system.detector.block.clear()  # YOLO hangs from now on
     hung_at, ticks_at = time.monotonic(), system.ctrl.ticks
-    assert wait_for(system.outputs_off, timeout=1.5)
-    assert time.monotonic() - hung_at < 1.0  # result_stale_s = 0.3 + margin
+    assert wait_for(system.outputs_off, timeout=1.5 * TIME_SCALE)
+    assert time.monotonic() - hung_at < 1.0 * TIME_SCALE  # result_stale_s = 0.3 + margin
     assert system.ctrl.state is State.COOLDOWN
     time.sleep(0.2)
     assert system.ctrl.ticks > ticks_at + 5  # loop kept running while vision hung
@@ -149,7 +149,7 @@ def test_camera_failure_during_deterrence_switches_off(system) -> None:  # type:
     system.motion()
     assert wait_for(lambda: system.ctrl.state is State.DETERRENCE)
     system.worker._source.fail_reads = True  # noqa: SLF001
-    assert wait_for(system.outputs_off, timeout=1.5)
+    assert wait_for(system.outputs_off, timeout=1.5 * TIME_SCALE)
     assert system.rec.of_type("vision_error")
 
 
@@ -160,8 +160,8 @@ def test_human_appearing_switches_off_quickly(system) -> None:  # type: ignore[n
     assert wait_for(lambda: system.ctrl.state is State.DETERRENCE)
     appeared = time.monotonic()
     system.scene = [det(BOAR), det(HUMAN, 0.5)]
-    assert wait_for(system.outputs_off, timeout=1.0)
-    assert time.monotonic() - appeared < 0.5
+    assert wait_for(system.outputs_off, timeout=1.0 * TIME_SCALE)
+    assert time.monotonic() - appeared < 0.5 * TIME_SCALE
     assert system.ctrl.state is State.COOLDOWN
 
 
@@ -181,8 +181,8 @@ def test_stalled_control_loop_is_caught_by_relay_heartbeat(system, monkeypatch) 
     assert wait_for(lambda: system.ctrl.state is State.DETERRENCE)
     run_freely.clear()  # controller loop is now stuck inside tick()
     stalled_at = time.monotonic()
-    assert wait_for(system.outputs_off, timeout=1.5)
-    assert time.monotonic() - stalled_at < 0.8  # heartbeat_timeout_s = 0.3 + watchdog period
+    assert wait_for(system.outputs_off, timeout=1.5 * TIME_SCALE)
+    assert time.monotonic() - stalled_at < 0.8 * TIME_SCALE  # heartbeat_timeout_s = 0.3 + watchdog period
     run_freely.set()
     system.stop()
 
@@ -208,7 +208,7 @@ def test_shutdown_is_fast_even_with_hung_vision(system) -> None:  # type: ignore
     t0 = time.monotonic()
     system.ctrl.request_stop()
     # Outputs must be OFF right away; joining the hung vision thread may take its timeout.
-    assert wait_for(system.outputs_off, timeout=0.5)
-    assert time.monotonic() - t0 < 0.5
+    assert wait_for(system.outputs_off, timeout=0.5 * TIME_SCALE)
+    assert time.monotonic() - t0 < 0.5 * TIME_SCALE
     system.thread.join(5.0)
     assert not system.thread.is_alive()

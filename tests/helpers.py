@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from typing import Any
 
 from config import BeeGuardConfig, parse_config
@@ -15,6 +16,10 @@ from vision.types import Detection, VisionResult
 
 from .conftest import default_raw
 
+# Audit D5: real-time thresholds scale with this factor on slow/loaded machines
+# (e.g. BEEGUARD_TEST_TIME_SCALE=3 on a busy Raspberry Pi). Default 1.0.
+TIME_SCALE = float(os.environ.get("BEEGUARD_TEST_TIME_SCALE", "1.0"))
+
 BOAR = "wild_boar"
 BADGER = "badger"
 HEDGEHOG = "hedgehog"
@@ -25,6 +30,7 @@ def sim_raw(**sections: dict[str, Any]) -> dict[str, Any]:
     """Default config + test species + deterrence enabled (mock actuators only)."""
     raw = default_raw()
     raw["pir"]["warmup_s"] = 0.0
+    raw["persistence"] = {"enabled": False}  # no shared state file between tests
     raw["controller"].update(cooldown_s=5.0, detecting_timeout_s=5.0, max_tracking_s=10.0)
     raw["deterrence"]["enabled"] = True
     raw["deterrence"]["species"] = {

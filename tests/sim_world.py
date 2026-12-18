@@ -5,6 +5,12 @@ up-positive, degrees). The simulated camera looks along the *actual* mock
 servo pose, so commands change what the camera sees in the next frame:
 a real closed loop. The simulator's true geometry (FOV, axis signs) can
 differ from the configured one to test miscalibration.
+
+Physical servo model (audit Y3): the real platform follows the *commanded*
+angle with a pure delay (``servo_lag_s``) and a lower slew rate
+(``servo_speed_dps``); the camera looks along the PHYSICAL pose while the
+controller only knows the commanded one. Frames can arrive with jittered
+intervals (``fps_jitter``) and an inference latency (``latency_s``).
 """
 
 from __future__ import annotations
@@ -40,6 +46,10 @@ class WorldSim:
         tilt_sign: int = 1,
         jitter: float = 0.0,
         seed: int = 0,
+        servo_lag_s: float | None = None,
+        servo_speed_dps: float = 1000.0,
+        fps_jitter: float = 0.0,
+        latency_s: float = 0.0,
     ) -> None:
         self.h = h
         self.bodies: list[Body] = []
@@ -52,14 +62,55 @@ class WorldSim:
 
         self._rng = random.Random(seed)
         self.max_abs_error: list[float] = []
+        self._physical = servo_lag_s is not None
+        self._lag = servo_lag_s or 0.0
+        self._speed = servo_speed_dps
+        self._fps_jitter = fps_jitter
+        self._latency = latency_s
+        self._cmd_history: list[tuple[float, float, float]] = []
+        self.actual = self._commanded()
+        self.pan_reversals = 0
+        self._last_pan_dir = 0
 
     def add(self, body: Body) -> Body:
         self.bodies.append(body)
         return body
 
-    def pose(self) -> tuple[float, float]:
+    def _commanded(self) -> tuple[float, float]:
         pt = self.h.hw.pan_tilt
         return (pt.pan.current_logical or 0.0, pt.tilt.current_logical or 0.0)
+
+    def pose(self) -> tuple[float, float]:
+        """Pose the camera actually has (physical model if enabled)."""
+        return self.actual if self._physical else self._commanded()
+
+    def _advance_physical(self, dt: float) -> None:
+        now = self.h.clock.now
+        cmd = self._commanded()
+        self._cmd_history.append((now, *cmd))
+        while len(self._cmd_history) > 2 and self._cmd_history[1][0] <= now - self._lag - 1.0:
+            self._cmd_history.pop(0)  # keep only what the delay model needs
+        if not self._physical:
+            return
+        delayed = cmd
+        for t, p, q in reversed(self._cmd_history):
+            if t <= now - self._lag:
+                delayed = (p, q)
+                break
+        else:
+            delayed = self._cmd_history[0][1:]  # type: ignore[assignment]
+        step = self._speed * dt
+        new = tuple(a + max(-step, min(step, d - a)) for a, d in zip(self.actual, delayed))
+        direction = (new[0] > self.actual[0]) - (new[0] < self.actual[0])
+        if direction and self._last_pan_dir and direction != self._last_pan_dir:
+            self.pan_reversals += 1
+        if direction:
+            self._last_pan_dir = direction
+        self.actual = new  # type: ignore[assignment]
+
+    def _tick(self, dt: float) -> None:
+        self.h.tick(dt)
+        self._advance_physical(dt)
 
     def project(self, b: Body) -> tuple[float, float] | None:
         pan, tilt = self.pose()
@@ -94,13 +145,22 @@ class WorldSim:
         return out
 
     def step(self, dt: float = 0.1, *, human_checked: bool = False, ticks: int = 2) -> None:
-        """Advance the world, publish one frame, run controller ticks for ``dt``."""
+        """Advance the world, capture a frame, deliver it after ``latency_s``, tick for ``dt``."""
+        if self._fps_jitter:
+            dt *= 1.0 + self._rng.uniform(-self._fps_jitter, self._fps_jitter)
         for b in self.bodies:
             b.az += b.v_az * dt
             b.el += b.v_el * dt
-        self.h.vision.push(*self.detections(), human_checked=human_checked)
-        for _ in range(ticks):
-            self.h.tick(dt / ticks)
+        detections = self.detections()  # image taken now, with the current physical pose
+        tick_dt = dt / ticks
+        elapsed = 0.0
+        while elapsed + 1e-9 < min(self._latency, dt):
+            self._tick(tick_dt)
+            elapsed += tick_dt
+        self.h.vision.push(*detections, human_checked=human_checked, age_s=elapsed)
+        while elapsed + 1e-9 < dt:
+            self._tick(tick_dt)
+            elapsed += tick_dt
 
     def run(self, seconds: float, dt: float = 0.1, **kw) -> None:  # type: ignore[no-untyped-def]
         for _ in range(int(round(seconds / dt))):

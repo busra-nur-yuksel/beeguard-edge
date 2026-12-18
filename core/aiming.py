@@ -116,8 +116,19 @@ class AimController:
         return 0.0 if self._off_target_since is None else now - self._off_target_since
 
     def update(
-        self, center: tuple[float, float], captured_at: float, pose: tuple[float, float], now: float
+        self,
+        center: tuple[float, float],
+        captured_at: float,
+        pose: tuple[float, float],
+        now: float,
+        move: bool = True,
+        stationary: bool = True,
     ) -> AimStatus:
+        """Evaluate the aim error; command the platform only if ``move`` is allowed.
+
+        On-target frames only count while the platform is ``stationary``: a
+        frame taken while it was still turning cannot prove the final aim.
+        """
         cfg = self._cfg
         ex, ey = self._geo.angle_error(*center)
         err = max(abs(ex), abs(ey))
@@ -125,7 +136,7 @@ class AimController:
         self._abs_history.append((captured_at, *target_abs))
 
         on = err <= cfg.on_target_deg
-        self._on_count = self._on_count + 1 if on else 0
+        self._on_count = self._on_count + 1 if (on and stationary) else 0
         aimed = self._on_count >= cfg.on_target_frames
         if on:
             self._off_target_since = None
@@ -136,7 +147,7 @@ class AimController:
         moving = err > threshold
         self._holding = not moving
         out_of_reach = False
-        if cfg.enabled and moving:
+        if cfg.enabled and moving and move:
             lo_p, hi_p = self._pt.pan.logical_limits
             lo_t, hi_t = self._pt.tilt.logical_limits
             desired = (pose[0] + cfg.pan_gain * ex, pose[1] + cfg.tilt_gain * ey)

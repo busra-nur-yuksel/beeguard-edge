@@ -81,7 +81,8 @@ def test_full_pipeline_with_real_models_and_images(cfg) -> None:  # type: ignore
     raw = deep_merge(raw, {"pir": {"warmup_s": 0.0, "debounce_s": 0.0},
                            "vision": {"result_stale_s": 120.0, "startup_grace_s": 120.0,
                                       "quality": {"max_frame_age_s": 120.0}},
-                           "controller": {"detecting_timeout_s": 300.0}})
+                           # max_detecting_s added with the audit fix O3 (must be >= timeout)
+                           "controller": {"detecting_timeout_s": 300.0, "max_detecting_s": 300.0}})
     cfg = parse_config(raw)
     source = ImageFolderSource(BEAR_TEST, loop=True, interval_s=0.0)
     vision = make_vision(cfg, source=source)

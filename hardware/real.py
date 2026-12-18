@@ -110,9 +110,19 @@ class Pca9685ServoDriver:
             from adafruit_servokit import ServoKit
         except ImportError as exc:
             raise HardwareError("adafruit-circuitpython-servokit not available") from exc
+        self._i2c: Any = None
         try:
-            self._kit = ServoKit(channels=16, address=address, frequency=frequency_hz)
-        except (ValueError, OSError, RuntimeError) as exc:
+            try:  # own the bus object so it can be released on close()
+                import board
+                import busio
+
+                self._i2c = busio.I2C(board.SCL, board.SDA)
+            except ImportError:
+                self._i2c = None  # ServoKit creates its own bus
+            kwargs: dict[str, Any] = {"i2c": self._i2c} if self._i2c is not None else {}
+            self._kit = ServoKit(channels=16, address=address, frequency=frequency_hz, **kwargs)
+        except Exception as exc:  # Blinka/I2C raise several types (O1)
+            self._release_bus()
             raise HardwareError(f"PCA9685 not reachable at 0x{address:02x}: {exc}") from exc
         self.address = address
 
@@ -123,23 +133,33 @@ class Pca9685ServoDriver:
             servo = self._kit.servo[channel]
             servo.set_pulse_width_range(min_pulse_us, max_pulse_us)
             servo.actuation_range = actuation_range_deg
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # wrap everything so the servo fault is always latched
             raise HardwareError(f"PCA9685 channel {channel} configure failed: {exc}") from exc
 
     def set_angle(self, channel: int, angle_deg: float) -> None:
         try:
             self._kit.servo[channel].angle = angle_deg
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # wrap everything so the servo fault is always latched
             raise HardwareError(f"PCA9685 channel {channel} write failed: {exc}") from exc
 
     def release(self, channel: int) -> None:
         try:
             self._kit.servo[channel].angle = None  # duty 0: no pulses
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # wrap everything so the servo fault is always latched
             raise HardwareError(f"PCA9685 channel {channel} release failed: {exc}") from exc
 
     def close(self) -> None:
         # Deliberately NOT calling PCA9685.deinit(): it resets the chip and
         # would drop every channel (servos lose torque). Hold/release is
-        # decided explicitly by the shutdown behavior before close().
+        # decided explicitly by the shutdown behavior before close(). Only the
+        # I2C bus handle is released (the chip keeps its PWM outputs).
         self._kit = None  # type: ignore[assignment]
+        self._release_bus()
+
+    def _release_bus(self) -> None:
+        if self._i2c is not None:
+            try:
+                self._i2c.deinit()
+            except Exception:
+                log.exception("I2C bus release failed")
+            self._i2c = None

@@ -32,6 +32,9 @@ MAX_STEP_DT_S = 0.1
 cannot turn into one large jump."""
 
 
+CLAMP_LOG_INTERVAL_S = 5.0
+
+
 class ServoError(HardwareError):
     """Servo command refused or servo driver failed."""
 
@@ -57,6 +60,7 @@ class ServoAxis:
         self._last_update: float | None = None
         self._fault: str | None = None
         self.clamp_events = 0
+        self._last_clamp_log = -math.inf
 
     # ---- frame conversion -----------------------------------------------
 
@@ -110,10 +114,14 @@ class ServoAxis:
         physical = self.clamp_physical(raw)
         if physical != raw:
             self.clamp_events += 1
-            log.warning(
-                "servo %s: target %.1f clamped to %.1f (limits %.1f..%.1f)",
-                self.name, raw, physical, self.cfg.min_angle_deg, self.cfg.max_angle_deg,
-            )
+            now = self._clock()
+            if now - self._last_clamp_log >= CLAMP_LOG_INTERVAL_S:  # D1: no 10 Hz log spam
+                self._last_clamp_log = now
+                log.warning(
+                    "servo %s: target %.1f clamped to %.1f (limits %.1f..%.1f, %d clamps so far)",
+                    self.name, raw, physical, self.cfg.min_angle_deg, self.cfg.max_angle_deg,
+                    self.clamp_events,
+                )
         assert self._target is not None
         if abs(physical - self._target) >= self.cfg.deadband_deg:
             self._target = physical

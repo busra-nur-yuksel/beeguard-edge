@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from typing import Any
 
 from config import BeeGuardConfig
 from hardware.interfaces import DEFAULT_CLOCK, Clock, DigitalInput, DigitalOutput, HealthStatus, ServoDriver
@@ -37,16 +38,24 @@ class Hardware:
     pan_tilt: PanTilt
     actuators_live: bool
     backends: dict[str, str] = field(default_factory=dict)
+    pin_factory: Any = None
+    """gpiozero pin factory (real GPIO only); closed last."""
+    motion_permitted: bool = True
+    """False on real servos without ``permissions.servo_motion``: servos are never driven."""
     _opened: bool = False
 
     def open(self, home_servos: bool = True) -> None:
-        """Relays OFF first, then sensors, then servos. Any failure closes everything."""
+        """Relays OFF first, then sensors, then servos. Any failure closes everything.
+
+        Servos are only commanded (homed) when ``home_servos`` and motion is
+        permitted; otherwise they stay unpowered (no PWM pulses).
+        """
         try:
             self.relays.open()
             self.relays.start_watchdog()
             self.pir.open()
             self.pan_tilt.open()
-            if home_servos:
+            if home_servos and self.motion_permitted:
                 self.pan_tilt.home()
         except BaseException:
             log.exception("hardware open failed: closing safely")
@@ -55,10 +64,14 @@ class Hardware:
         self._opened = True
 
     def health(self) -> dict[str, HealthStatus]:
+        pan_tilt = self.pan_tilt.health()
+        if not self.motion_permitted and not pan_tilt.ok and not self.pan_tilt.fault_reason:
+            # Not homed on purpose: servo motion is not permitted on real hardware.
+            pan_tilt = HealthStatus(True, "motion not permitted (servos idle)", pan_tilt.details)
         return {
             "relays": self.relays.health(),
             "pir": self.pir.health(),
-            "pan_tilt": self.pan_tilt.health(),
+            "pan_tilt": pan_tilt,
         }
 
     def close(self) -> None:
@@ -72,6 +85,12 @@ class Hardware:
                 step()
             except Exception:
                 log.exception("%s close failed", name)
+        if self.pin_factory is not None:
+            try:
+                self.pin_factory.close()
+            except Exception:
+                log.exception("pin factory close failed")
+            self.pin_factory = None
         self._opened = False
 
     def __enter__(self) -> Hardware:
@@ -88,8 +107,8 @@ def build_hardware(cfg: BeeGuardConfig, *, clock: Clock = DEFAULT_CLOCK) -> Hard
     backends: dict[str, str] = {}
     outputs: dict[str, DigitalOutput] = {}
     off_level = RelayBoard.level_for(False, cfg.relay.active_low)
+    pin_factory: Any = None
     try:
-        pin_factory = None
         if cfg.uses_real_inputs:
             from hardware import real
 
@@ -136,6 +155,11 @@ def build_hardware(cfg: BeeGuardConfig, *, clock: Clock = DEFAULT_CLOCK) -> Hard
                 obj.close()
             except Exception:
                 log.exception("cleanup: close failed")
+        if pin_factory is not None:
+            try:
+                pin_factory.close()
+            except Exception:
+                log.exception("cleanup: pin factory close failed")
         raise
 
     relays = RelayBoard(
@@ -177,4 +201,6 @@ def build_hardware(cfg: BeeGuardConfig, *, clock: Clock = DEFAULT_CLOCK) -> Hard
         pan_tilt=pan_tilt,
         actuators_live=cfg.actuators_live,
         backends=backends,
+        pin_factory=pin_factory,
+        motion_permitted=(not cfg.actuators_live) or cfg.permissions.servo_motion,
     )

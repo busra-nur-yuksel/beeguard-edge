@@ -63,7 +63,9 @@ def test_tracking_continues_during_deterrence_for_moving_target(clock) -> None: 
         errors.append(sim.angular_error(boar))
     assert h.ctrl.state is State.DETERRENCE
     assert max(errors) < h.cfg.aiming.on_target_deg  # platform follows
-    assert h.hw.pan_tilt.pan.current_logical > 2.0
+    # By design the platform may trail the target by up to resume_deg (hysteresis);
+    # the earlier fixed bound (> 2.0 deg) was stricter than the design.
+    assert boar.az - h.hw.pan_tilt.pan.current_logical <= h.cfg.aiming.resume_deg + 0.1
 
 
 def test_target_beyond_mechanical_range_is_never_deterred(clock) -> None:  # type: ignore[no-untyped-def]

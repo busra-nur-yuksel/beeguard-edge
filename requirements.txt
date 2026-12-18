@@ -1,19 +1,25 @@
-# Runtime dependencies.
+# Runtime dependencies (Python >= 3.11; Raspberry Pi OS Bookworm ships 3.11).
+# Verified on Windows with Python 3.14 and 3.11 (numpy 2.x and numpy 1.26 + OpenCV 4.10).
 #
-# Hardware (Raspberry Pi only). On Raspberry Pi OS gpiozero and lgpio normally
-# come from apt (python3-gpiozero, python3-lgpio) and are visible in the venv
-# created with --system-site-packages. Do not force-install into system Python.
+# Hardware (Raspberry Pi only). Prefer apt packages (python3-gpiozero, python3-lgpio)
+# made visible through a venv created with --system-site-packages; pip-building
+# lgpio needs the C library and swig. Never force-install into system Python.
 gpiozero>=2.0; sys_platform == "linux"
 lgpio>=0.2; sys_platform == "linux"
-adafruit-circuitpython-servokit>=1.3; sys_platform == "linux"
+adafruit-circuitpython-servokit>=1.3; sys_platform == "linux"   # pulls Adafruit-Blinka
 
-# Vision (Stage 3). Ultralytics pulls torch (CPU), OpenCV and numpy.
-# Developed/tested with ultralytics 8.4.220, torch 2.15 (CPU), OpenCV 5.1, numpy 2.5 on Windows.
-ultralytics>=8.3.0
+# Vision. The wildlife model was trained with ultralytics 8.4.184 (model metadata);
+# stay on the 8.4 series until the model is re-validated with a newer release.
+# Ultralytics pulls torch (CPU), OpenCV (opencv-python) and numpy.
+ultralytics>=8.4.184,<8.5
+
+# Raspberry Pi: apt's python3-picamera2 / python3-simplejpeg are built against
+# numpy 1.x. A numpy 2.x wheel inside the venv breaks them (ABI), so pin < 2 there.
+numpy>=1.24,<2; sys_platform == "linux" and platform_machine == "aarch64"
+
 psutil>=5.9   # benchmark CPU/RAM metrics (optional at runtime)
 
-# Camera (Pi only): Picamera2 is NOT installed with pip. Use apt:
+# Camera (Pi only): Picamera2 is NOT installed with pip:
 #   sudo apt install python3-picamera2
-# RISK (to verify on the Pi): apt's picamera2/simplejpeg are built against the
-# system numpy 1.x; a pip-installed numpy 2.x inside the venv can break them.
-# If that happens, pin numpy<2 in the venv.
+# On Raspberry Pi OS Lite, opencv-python (pulled by ultralytics) may need libGL;
+# if it fails, install python3-opencv via apt or replace it with opencv-python-headless.

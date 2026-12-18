@@ -9,6 +9,8 @@ from typing import Any
 from config import PROJECT_ROOT, BeeGuardConfig, resolve_path
 from core.controller import Controller
 from core.events import EventRecorder, JsonlRecorder
+from core.persist import FileStateStore, MemoryStateStore, StateStore
+from core.sdnotify import SystemdNotifier
 from hardware.factory import build_hardware
 from hardware.interfaces import DEFAULT_CLOCK, Clock
 from vision.camera import (
@@ -44,7 +46,21 @@ def make_recorder(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> EventRec
     directory = Path(cfg.events.directory)
     if not directory.is_absolute():
         directory = PROJECT_ROOT / directory
-    return JsonlRecorder(directory, max_queue=cfg.events.max_queue, clock=clock)
+    e = cfg.events
+    return JsonlRecorder(
+        directory,
+        max_queue=e.max_queue,
+        max_file_mb=e.max_file_mb,
+        max_total_mb=e.max_total_mb,
+        retention_days=e.retention_days,
+        clock=clock,
+    )
+
+
+def make_state_store(cfg: BeeGuardConfig) -> StateStore:
+    if not cfg.persistence.enabled:
+        return MemoryStateStore()
+    return FileStateStore(resolve_path(cfg.persistence.state_file))
 
 
 def make_source(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> FrameSource:
@@ -58,6 +74,8 @@ def make_source(cfg: BeeGuardConfig, clock: Clock = DEFAULT_CLOCK) -> FrameSourc
             sensor_size=(c.sensor_width, c.sensor_height),
             capture_timeout_s=c.capture_timeout_s,
             camera_index=c.camera_index,
+            tuning_file=c.tuning_file,
+            max_timestamp_age_s=c.max_timestamp_age_s,
             clock=clock,
         )
     if v.source == "video":
@@ -114,6 +132,8 @@ def make_vision(
         source if source is not None else make_source(cfg, clock),
         detector if detector is not None else make_detector(cfg, clock),
         quality=make_quality(cfg),
+        idle_probe_s=cfg.vision.idle_probe_s if cfg.vision.source == "camera" else 0.0,
+        stall_timeout_s=cfg.vision.stall_timeout_s,
         clock=clock,
     )
 
@@ -123,6 +143,8 @@ def build_controller(
     *,
     recorder: EventRecorder | None = None,
     vision: VisionFeed | None = None,
+    state_store: StateStore | None = None,
+    notifier: SystemdNotifier | None = None,
     clock: Clock = DEFAULT_CLOCK,
 ) -> Controller:
     # Models load first: if a model file is missing or its classes do not
@@ -135,4 +157,6 @@ def build_controller(
         feed,
         recorder if recorder is not None else make_recorder(cfg, clock),
         clock=clock,
+        state_store=state_store if state_store is not None else make_state_store(cfg),
+        notifier=notifier,
     )

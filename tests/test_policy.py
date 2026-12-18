@@ -190,6 +190,8 @@ def test_live_hardware_requires_every_validation(clock) -> None:  # type: ignore
 
 
 def test_live_hardware_allowed_only_when_fully_validated(clock) -> None:  # type: ignore[no-untyped-def]
+    # Audit fix Y5: besides all validations, real outputs now need explicit,
+    # separate permissions (previously "fully validated" alone was enough).
     raw = sim_raw(system={"mode": "real", "dry_run": False}, vision={"human_detection_validated": True})
     for ch in raw["relay"]["channels"].values():
         ch["validated"] = True
@@ -198,6 +200,10 @@ def test_live_hardware_allowed_only_when_fully_validated(clock) -> None:  # type
         sp["validated"] = True
     cfg = parse_config(raw)
     assert not DeterrencePolicy(cfg, aiming_calibrated=False, clock=clock).decide(_target(cfg)).allowed
+    denied = DeterrencePolicy(cfg, aiming_calibrated=True, clock=clock).decide(_target(cfg))
+    assert not denied.allowed and "no output permitted" in denied.reason
+    raw["permissions"] = {"light": True, "siren": True, "siren_environment_validated": True}
+    cfg = parse_config(raw)
     assert DeterrencePolicy(cfg, aiming_calibrated=True, clock=clock).decide(_target(cfg)).allowed
 
 

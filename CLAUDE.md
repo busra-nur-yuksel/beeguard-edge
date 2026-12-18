@@ -35,7 +35,7 @@ Röle mantığı: HIGH = OFF, LOW = ON. Başlangıçta, hata halinde ve kapanı�
 - Servolar 90 derece merkezlendi; 75–105 derece aralığı yüksüz denendi. Bu aralık yüklü mekanizma için güvenlik garantisi değildir.
 - Kamera sensörü algılanıyor ancak frame start timeout nedeniyle görüntü alınamıyor. Kamera adaptörü, kayıtlı video ve mock kaynakları ile geliştirme devam etmeli.
 - Projektör mekanik montajı, yüklü servo testi, kablo sabitleme, bütünleşik güç/işlev testi bekliyor.
-- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı), Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) ve Aşama 4 (çok hedefli takip, kapalı çevrimli yönelme, yeniden arama, durum olayları) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
+- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı), Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) Aşama 4 (çok hedefli takip, kapalı çevrimli yönelme, yeniden arama, durum olayları) ve teknik denetim düzeltmeleri (19 Aralık 2026) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
 - YOLO modelleri Windows'ta gerçek çıkarımla çalıştırıldı (entegrasyon). Veri seti görüntüleri üzerindeki ölçümler saha doğrulaması değildir; görüntülerin eğitimde kullanılıp kullanılmadığı bilinmiyor.
 - Fiziksel test sonucu olmadan PASS yazma. Donanım arızasını yazılımla gizleme.
 
@@ -88,6 +88,14 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
 - Servo kapanış davranışı (`hold`/`release`) yapılandırılabilir; fiziksel testlerden sonra kesinleştirilecek.
 - Geçici hatalarda sınırlı otomatik toparlanma, kritik hatalarda manuel müdahale (röle fault'u yalnızca açık `reset_fault()` ile temizlenir).
 - Mevcut prototipte tek tip siren ve aç/kapa kontrollü projektör kullanılır.
+- Denetim sonrası kararlar (19 Aralık 2026):
+  - K1: systemd watchdog (`Type=notify`, `WatchdogSec`, `ExecStopPost` ile `deploy/relays-off.sh`) ve BCM2835 donanım watchdog'u birlikte kullanılacak; dosyalar `deploy/` altında hazır, Pi'ye **uygulanmadı**. Harici güvenlik devresinin koruma sağladığı varsayılmaz.
+  - K2: GPIO/röle durumu (süreç dışı, boot, reset) Aşama 5'te fiziksel olarak doğrulanacak; gerekirse pull-up eklenecek. Şimdilik donanım değişikliği yok.
+  - Y5: Siren sistemde kalır. Gerçek donanımda projektör ve siren için ayrı izinler var (`[permissions] light`, `siren`); otomatik siren ayrıca `vision.human_detection_validated` ve `permissions.siren_environment_validated` gerektirir.
+  - İnsan algılandığında durum geçişleri dahil hiçbir otomatik servo hareketi yok (insan kilidi). Gerçek servo hareketi `permissions.servo_motion` ile ayrıca açılır; izin yoksa servolara hiç komut gitmez.
+  - Kamera zaman damgası sensör zamanından alınır (Picamera2 `SensorTimestamp`); doğrulanamayan zaman damgalı kare reddedilir.
+  - Hatalı veya artık geçersiz davranışı doğrulayan eski testler gerekçeli olarak güncellendi (commit mesajında listelendi).
+  - YOLO modeli yeniden eğitilmeyecek; açık algılama konuları `docs/detection_todo.md`.
 - Aşama 4 kararları (18 Aralık 2026):
   - Kapalı çevrimli yönelme: pinhole modeliyle piksel→açı, yakalama anındaki platform pozisyonuna göre gecikme telafisi, kazanç ≤ 1, kare başı adım sınırı, deadband (1°) < devam histerezisi (2°) < nişan toleransı (3°), iz merkezinde EMA. Tüm kalibrasyon değerleri yer tutucudur; `aiming.calibrated = false` iken gerçek donanımda caydırma reddedilir.
   - Hedefe nişan alınmadan (3 kare art arda) veya hedef mekanik menzil dışındayken caydırma yok. Caydırma sırasında takip sürer; nişan 1 sn kaybedilirse çıkışlar kapanır. Caydırma sırasında hedef değiştirilmez (kilit).

@@ -229,9 +229,19 @@ class ImageFolderSource:
 class Picamera2Source:
     """IMX219 NoIR via Picamera2 (Raspberry Pi only; not testable on Windows).
 
-    A full-FOV sensor mode is requested explicitly; the ISP scales it to the
-    output size. Every capture uses a timeout, so a "frame start timeout"
-    becomes a :class:`CameraError` instead of a hung worker.
+    * A full-FOV sensor mode is requested explicitly; the ISP scales it.
+    * The NoIR tuning file is loaded (``tuning_file``), so AWB/colour match
+      the IR-cut-less module.
+    * ``captured_at`` comes from the sensor timestamp (``SensorTimestamp``,
+      start of exposure, nanoseconds on the kernel monotonic clock), NOT
+      from the moment the frame was read. A frame that waited in a buffer is
+      therefore seen as old. Missing or implausible timestamps reject the
+      frame (freshness cannot be proven).
+    * Every capture has a timeout. After a timeout the camera is restarted
+      on the next read, so an abandoned request cannot block later captures.
+
+    ASSUMPTION (verify on the Pi, Stage 5): SensorTimestamp uses the same
+    clock as ``time.monotonic()`` (CLOCK_MONOTONIC / BOOTTIME without suspend).
     """
 
     def __init__(
@@ -243,16 +253,24 @@ class Picamera2Source:
         sensor_size: tuple[int, int],
         capture_timeout_s: float,
         camera_index: int = 0,
+        tuning_file: str = "",
+        max_timestamp_age_s: float = 5.0,
         clock: Clock = DEFAULT_CLOCK,
+        mono_clock: Clock = time.monotonic,
     ) -> None:
         self._size = (width, height)
         self._fps = fps
         self._sensor_size = sensor_size
         self._timeout = capture_timeout_s
         self._index = camera_index
+        self._tuning_file = tuning_file
+        self._max_ts_age = max_timestamp_age_s
         self._clock = clock
+        self._mono = mono_clock
         self._cam: Any = None
+        self._needs_restart = False
         self._next_id = 0
+        self.restarts = 0
 
     def open(self) -> None:
         try:
@@ -260,7 +278,11 @@ class Picamera2Source:
         except ImportError as exc:
             raise CameraError("picamera2 not available (Raspberry Pi OS: apt install python3-picamera2)") from exc
         try:
-            cam = Picamera2(self._index)
+            if self._tuning_file:
+                tuning = Picamera2.load_tuning_file(self._tuning_file)
+                cam = Picamera2(self._index, tuning=tuning)
+            else:
+                cam = Picamera2(self._index)
             frame_us = int(1_000_000 / self._fps)
             config = cam.create_video_configuration(
                 main={"size": self._size, "format": "RGB888"},
@@ -273,22 +295,49 @@ class Picamera2Source:
         except Exception as exc:  # libcamera raises various error types
             raise CameraError(f"camera start failed: {exc}") from exc
         self._cam = cam
-        log.info("Picamera2 started: %s from sensor mode %s @ %.1f fps", self._size, self._sensor_size, self._fps)
+        self._needs_restart = False
+        log.info("Picamera2 started: %s from sensor mode %s @ %.1f fps (tuning %s)",
+                 self._size, self._sensor_size, self._fps, self._tuning_file or "default")
+
+    def _restart(self) -> None:
+        log.warning("restarting camera after a capture failure")
+        self.close()
+        self.restarts += 1
+        self.open()
 
     def read(self) -> Frame:
         if self._cam is None:
             raise CameraError("camera not open")
+        if self._needs_restart:
+            self._restart()
         try:
-            job = self._cam.capture_array("main", wait=False)
-            image = self._cam.wait(job, timeout=self._timeout)
+            job = self._cam.capture_request(wait=False)
+            request = self._cam.wait(job, timeout=self._timeout)
         except TimeoutError as exc:
+            self._needs_restart = True
             raise CameraError(f"capture timeout after {self._timeout}s") from exc
         except Exception as exc:
+            self._needs_restart = True
             raise CameraError(f"capture failed: {exc}") from exc
+        try:
+            image = request.make_array("main")
+            metadata = request.get_metadata()
+        finally:
+            request.release()
         if image is None:
             raise CameraError("capture returned no image")
+        captured_at = self._captured_at(metadata)
         self._next_id += 1
-        return Frame(self._next_id, self._clock(), image, time.time(), "picamera2")
+        return Frame(self._next_id, captured_at, image, time.time(), "picamera2")
+
+    def _captured_at(self, metadata: dict[str, Any]) -> float:
+        ts_ns = metadata.get("SensorTimestamp") if isinstance(metadata, dict) else None
+        if not isinstance(ts_ns, (int, float)) or ts_ns <= 0:
+            raise CameraError("frame has no SensorTimestamp: freshness cannot be verified")
+        age = self._mono() - ts_ns / 1e9
+        if age < -0.05 or age > self._max_ts_age:
+            raise CameraError(f"implausible sensor timestamp (age {age:.3f}s)")
+        return self._clock() - max(0.0, age)
 
     def close(self) -> None:
         if self._cam is not None:

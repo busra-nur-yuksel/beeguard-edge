@@ -279,9 +279,12 @@ def test_target_lost_during_tracking(clock) -> None:  # type: ignore[no-untyped-
 
 
 def test_target_lost_during_deterrence_switches_off(clock) -> None:  # type: ignore[no-untyped-def]
+    # Audit fix O7: tracks associate by position, so a different label at the SAME
+    # spot is treated as label flicker of the same animal. The original intent
+    # (the deterred animal disappears) is kept by placing the other species elsewhere.
     h = Harness(clock)
     h.to_deterrence()
-    h.frames(det(BADGER), n=8)  # another species, original target gone
+    h.frames(det(BADGER, bbox=(0.0, 0.0, 0.1, 0.1)), n=8)  # another animal elsewhere, target gone
     assert h.outputs_off()
     assert h.ctrl.state is State.COOLDOWN
     assert h.rec.of_type("deterrence_stopped")[-1].data["reason"] == "target lost"

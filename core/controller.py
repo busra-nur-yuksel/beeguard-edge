@@ -198,6 +198,8 @@ class Controller:
         # media problems never reach the safety logic.
         self._media = media
         self._media_extend_at: dict[str, float] = {}
+        self._media_wake = False  # a media event was triggered during this wake
+        self._media_post_until: float | None = None  # camera kept on in COOLDOWN for the post-roll
         self._next_status_file = 0.0
         self._tracker = TargetTracker(
             cfg.tracking,
@@ -739,6 +741,10 @@ class Controller:
             self._end_deterrence(self._session.outcome())
 
     def _on_cooldown(self, now: float, motion: MotionEvent | None, result: VisionResult | None) -> None:
+        if self._media_post_until is not None and now >= self._media_post_until:
+            self._media_post_until = None
+            self._media_wake = False
+            self._vision.set_active(False)  # post-roll frames done
         if motion is not None:
             self._suppressed_motion += 1
         if now - self._entered_at >= self._cfg.controller.cooldown_s:
@@ -858,7 +864,16 @@ class Controller:
             self._target_track_id = None if selected is None else selected.track_id
             self._search.stop()
         elif dst in (State.IDLE, State.COOLDOWN, State.FAULT):
-            self._vision.set_active(False)
+            if dst is State.COOLDOWN and self._media_wake and self._media is not None \
+                    and self._cfg.media.video_enabled:
+                # Stage 5E: frames for the clip's post-roll only. COOLDOWN ignores all
+                # vision results, so this changes nothing in the safety logic.
+                self._media_post_until = now + self._cfg.media.post_s
+            else:
+                self._vision.set_active(False)
+                self._media_post_until = None
+            if dst is not State.COOLDOWN:
+                self._media_wake = False
             self._target = None
             self._target_track_id = None
             self._confirmer.reset()
@@ -1061,6 +1076,8 @@ class Controller:
         """Non-blocking hand-off to the media recorder; failures are logged, never raised."""
         if self._media is None:
             return
+        if name == "trigger":
+            self._media_wake = True
         try:
             getattr(self._media, name)(*args)
         except Exception:

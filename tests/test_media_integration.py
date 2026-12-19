@@ -96,6 +96,21 @@ def test_broken_media_never_disturbs_the_safety_logic(clock) -> None:  # type: i
     assert h.ctrl.status()["health"]["media"]["ok"] is False
 
 
+def test_camera_stays_on_in_cooldown_only_for_the_clip_post_roll(clock) -> None:  # type: ignore[no-untyped-def]
+    cfg = sim_cfg(media={"enabled": True, "post_s": 2.0, "max_s": 30.0})  # cooldown_s = 5 (sim_cfg)
+    h = harness(clock, FakeMedia(), cfg)
+    h.to_deterrence()
+    h.frames(n=10)  # lost -> COOLDOWN
+    assert h.ctrl.state is State.COOLDOWN and h.vision.active  # post-roll frames for the clip
+    assert h.outputs_off()
+    h.tick(1.5, n=2)  # 3 s: past post_s, still inside the cooldown
+    assert h.ctrl.state is State.COOLDOWN and not h.vision.active
+    plain = Harness(clock)  # without media: camera off immediately, as before
+    plain.to_deterrence()
+    plain.frames(n=10)
+    assert plain.ctrl.state is State.COOLDOWN and not plain.vision.active
+
+
 @pytest.mark.skipif(find_ffmpeg(sim_cfg().media) is None, reason="ffmpeg not available")
 def test_real_time_media_does_not_starve_the_control_loop(tmp_path) -> None:  # type: ignore[no-untyped-def]
     """Real control loop + real ffmpeg encoding of a clip while the boar is deterred."""

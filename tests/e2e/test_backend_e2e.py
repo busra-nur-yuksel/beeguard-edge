@@ -40,8 +40,9 @@ def login(email: str) -> dict[str, str]:
 class Run:
     """One isolated controller + bridge pair (own logs, status file, queue)."""
 
-    def __init__(self, tmp: Path, device: str = "SIM-DEMO-1") -> None:
+    def __init__(self, tmp: Path, device: str = "SIM-DEMO-1", extra: str = "") -> None:
         self.tmp = tmp
+        self.media_dir = tmp / "media"
         devices = json.loads(DEVICES.read_text(encoding="utf-8"))["devices"]
         dev = next(d for d in devices if d["name"] == device)
         self.device_id = dev["deviceId"]
@@ -54,7 +55,9 @@ class Run:
             f'[persistence]\nstate_file = "{(tmp / "state.json").as_posix()}"\n'
             f'[bridge]\ncredentials_file = "{creds.as_posix()}"\n'
             f'queue_path = "{(tmp / "queue.sqlite3").as_posix()}"\nbackend_url = "{BACKEND}"\n'
-            f'heartbeat_interval_s = 5.0\nstatus_stale_s = 12.0\n',
+            f'heartbeat_interval_s = 5.0\nstatus_stale_s = 12.0\n'
+            f'[media]\ndirectory = "{self.media_dir.as_posix()}"\npre_s = 3.0\npost_s = 4.0\nmax_s = 20.0\n'
+            f'min_interval_s = 0.0\nmin_free_disk_mb = 300\n' + extra,
             encoding="utf-8")
         self.started = datetime.now(timezone.utc)
         self.bridge: subprocess.Popen[str] | None = None
@@ -149,7 +152,9 @@ def test_animal_threat_reaches_owner_and_neighbour(tmp_path, users) -> None:  # 
 
 
 def test_human_only_notifies_the_owner_and_is_never_a_threat(tmp_path, users) -> None:  # type: ignore[no-untyped-def]
-    run = Run(tmp_path)
+    # Stage 5E: the simulation profile enables human media explicitly; this test keeps
+    # checking the privacy default (no transfer) by switching it off again.
+    run = Run(tmp_path, extra="[human_safety]\nshare_images = false\n")
     run.start_bridge()
     try:
         run.simulate("human", 24)

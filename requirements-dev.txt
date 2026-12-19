@@ -1,3 +1,5 @@
 # Development / test dependencies (Windows and Pi).
 pytest>=8
 coverage>=7.4
+httpx>=0.28,<0.29     # cloud bridge tests
+imageio-ffmpeg>=0.5   # ffmpeg binary for media tests / Windows simulation (Pi: apt install ffmpeg)

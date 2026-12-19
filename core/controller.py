@@ -180,6 +180,7 @@ class Controller:
         outbox: TelemetryOutbox | None = None,
         notifier: SystemdNotifier | None = None,
         status_writer: StatusFileWriter | None = None,
+        media: Any = None,
     ) -> None:
         self._cfg = cfg
         self._hw = hardware
@@ -193,6 +194,10 @@ class Controller:
         self.outbox = outbox if outbox is not None else TelemetryOutbox(cfg.telemetry.outbox_size)
         self._notifier = notifier if notifier is not None else SystemdNotifier(env={})
         self._status_writer = status_writer
+        # Stage 5E: media recorder (photos/clips). Only non-blocking hand-offs from here;
+        # media problems never reach the safety logic.
+        self._media = media
+        self._media_extend_at: dict[str, float] = {}
         self._next_status_file = 0.0
         self._tracker = TargetTracker(
             cfg.tracking,
@@ -369,12 +374,14 @@ class Controller:
             return
         self._episode = Episode(self._next_episode_id("a"), self._target.label, now,
                                 self._target.confidence, now)
+        self._media_call("trigger", "animal", self._episode.episode_id, self._episode.label, now)
 
     def _end_episode(self, reason: str) -> None:
         ep = self._episode
         if ep is None:
             return
         self._episode = None
+        self._media_call("end", ep.episode_id, self._clock())
         self._rec.record(
             "episode_ended",
             episode_id=ep.episode_id,
@@ -436,6 +443,7 @@ class Controller:
         except Exception as exc:
             self._critical(f"vision start failed: {exc}")
             return
+        self._media_call("start")  # media thread (photos/clips); failures never block startup
         if not self._hw.motion_permitted:
             self._rec.record("servo_motion_not_permitted",
                              reason="permissions.servo_motion is false on real hardware")
@@ -579,6 +587,8 @@ class Controller:
             self._vision.stop()
         except Exception:
             log.exception("vision stop failed")
+        # Media last (outputs are already OFF): open clips are finished, bounded wait.
+        self._media_call("stop", 10.0)
         if prev is not State.SHUTDOWN:
             self._rec.record("state", src=prev.value, dst=State.SHUTDOWN.value, reason=reason)
         self._rec.record("shutdown", reason=reason, ticks=self.ticks, overruns=self.loop_overruns,
@@ -899,6 +909,8 @@ class Controller:
             self._human_seen_at = now
             self._human_clear_frames = 0
             self._search.stop()  # no search sweeps while a human is around
+            if self._human_notified and self._human_episode_id is not None:
+                self._media_extend(self._human_episode_id, now)
             best = assessment.humans[0].confidence
             self._human_max_conf = max(self._human_max_conf, best)
             hs = self._cfg.human_safety
@@ -906,6 +918,7 @@ class Controller:
                 self._human_notified = True
                 # No position, no image reference, no count: owner notification only.
                 self._human_episode_id = self._next_episode_id("h")
+                self._media_call("trigger", "human", self._human_episode_id, None, now)
                 self._rec.record("human_detected", human_episode_id=self._human_episode_id,
                                  state=self._state.value,
                                  confidence=round(best, 3), during_deterrence=self._session.running)
@@ -921,6 +934,8 @@ class Controller:
             self._human_present = False
             self._rec.record("human_safety_released", clear_frames=self._human_clear_frames)
             if self._human_notified:
+                if self._human_episode_id is not None:
+                    self._media_call("end", self._human_episode_id, now)
                 since = self._human_since if self._human_since is not None else now
                 self._rec.record("human_cleared", human_episode_id=self._human_episode_id,
                                  duration_s=round(now - since, 1),
@@ -1013,6 +1028,7 @@ class Controller:
         if self._episode is not None:
             self._episode.last_seen_mono = now
             self._episode.confidence = max(self._episode.confidence, self._target.confidence)
+            self._media_extend(self._episode.episode_id, now)
         return True
 
     def _start_search(self, now: float) -> None:
@@ -1041,6 +1057,23 @@ class Controller:
         if self._cfg.aiming.enabled:
             self._hw.pan_tilt.set_target(*target)
 
+    def _media_call(self, name: str, *args: Any) -> None:
+        """Non-blocking hand-off to the media recorder; failures are logged, never raised."""
+        if self._media is None:
+            return
+        try:
+            getattr(self._media, name)(*args)
+        except Exception:
+            log.exception("media %s failed (ignored by the controller)", name)
+
+    def _media_extend(self, event_id: str, now: float) -> None:
+        if now < self._media_extend_at.get(event_id, float("-inf")):
+            return
+        self._media_extend_at[event_id] = now + 0.5
+        if len(self._media_extend_at) > 64:
+            self._media_extend_at.clear()
+        self._media_call("extend", event_id, now)
+
     def _maybe_status_file(self, now: float) -> None:
         if self._status_writer is None or now < self._next_status_file:
             return
@@ -1061,6 +1094,11 @@ class Controller:
         self._next_health = now + self._cfg.controller.health_check_s
         health = dict(self._hw.health())
         health["vision"] = self._vision.health()
+        if self._media is not None:  # informational only: never a FAULT
+            try:
+                health["media"] = self._media.health()
+            except Exception:
+                health["media"] = HealthStatus(False, "media health unavailable", {})
         self._health = health
         for name, status in health.items():
             was_alert = self._health_alerts.get(name, False)

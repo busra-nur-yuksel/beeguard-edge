@@ -46,6 +46,16 @@ device_id = "sim-demo-1"
 status_file = "state/sim/status.json"
 status_interval_s = 5.0
 
+[human_safety]
+share_images = true          # SIMULATION ONLY: transfer of (synthetic) human media to the owner
+
+[media]                      # SIMULATION: synthetic frames stamped "BEEGUARD SIMULASYON"
+enabled = true
+directory = "state/sim/media"
+capture_human = true         # SIMULATION ONLY (default false: privacy)
+min_free_disk_mb = 1000
+min_interval_s = 20.0
+
 [bridge]
 enabled = true
 backend_url = "http://localhost:8000"   # local Docker stack; https is required on the field profile
@@ -55,3 +65,4 @@ heartbeat_interval_s = 10.0
 status_stale_s = 20.0
 poll_interval_s = 0.5
 assume_clock_synced_if_unknown = true    # Windows has no NTP status; refused on the field profile
+upload_media = true                      # SIMULATION: synthetic media only

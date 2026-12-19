@@ -102,10 +102,45 @@ loop_stall_warn_s = 0.5      # tick-to-tick gap logged as a "loop_stall" event
 notify = true                # human_detected / human_cleared events -> owner notification (no positions)
 notify_min_confidence = 0.5  # notification threshold; safety already reacts at vision.human_min_confidence
 track = true                 # follow a human when no animal is targeted (real HW: permissions.human_tracking)
-share_images = false         # snapshot of a human event for the owner (bridge upload)
+share_images = false         # TRANSFER of human photos/videos to the owner (collection: media.capture_human)
 light_with_human_validated = false  # Stage 6: projector verified safe with a human in view
 siren_with_human_validated = false  # Stage 6: siren sound level + exposure distance verified
 light_beam_clearance = 0.25  # PLACEHOLDER: human must be this far (image fraction) from the boresight
+
+[media]                      # event photos + short videos (Stage 5E); ALL values are placeholders (Stage 6)
+enabled = false
+directory = "state/media"    # never committed (state/ is gitignored)
+capture_animal = true
+capture_human = false        # privacy: human images are not even collected unless enabled
+photo_enabled = true
+photo_max_width = 1280
+photo_jpeg_quality = 85
+photo_max_kb = 800
+photo_window_s = 2.0         # sharpest qualifying frame within this window
+photo_min_sharpness = 15.0   # Laplacian variance; blurrier frames are not saved
+video_enabled = true
+pre_s = 5.0                  # pre-event ring buffer (only frames since PIR woke the camera)
+post_s = 15.0                # after the last activity of the event
+max_s = 30.0
+video_width = 640
+video_height = 480
+video_fps = 10               # constant-rate output; source frames repeated if inference is slower
+video_codec = "libx264"      # Pi 4 hardware encoder: "h264_v4l2m2m" (NOT verified, Stage 6)
+video_crf = 28
+video_preset = "veryfast"
+video_threads = 1            # keep CPU for the control loop and YOLO
+video_max_mb = 20.0
+ffmpeg_path = ""             # "" = ffmpeg on PATH, else imageio-ffmpeg (Windows simulation)
+buffer_jpeg_quality = 80
+buffer_max_mb = 16.0         # hard cap of the ring buffer memory
+frame_queue = 8
+min_interval_s = 60.0        # per kind (animal / human)
+max_events_per_hour = 12
+max_storage_mb = 500.0       # local media storage cap (new media refused when full)
+min_free_disk_mb = 500.0
+retention_animal_days = 30.0 # local files not yet uploaded
+retention_human_days = 7.0
+keep_uploaded = false
 
 [bridge]                     # cloud bridge: separate process (python bridge_main.py), Stage 5
 enabled = false
@@ -122,7 +157,8 @@ max_backoff_s = 600.0
 require_https = false
 assume_clock_synced_if_unknown = false  # Windows simulation only; refused on the field profile
 firmware_version = "beeguard-firmware-0.5"
-upload_snapshots = false     # real image upload stays off
+upload_media = false         # animal photos/videos -> backend (human media: human_safety.share_images)
+media_retry_limit = 12
 
 [permissions]                # REAL hardware only (mock/dry-run actuators are simulated)
 servo_motion = false         # autonomous pan-tilt motion (aim, search, homing)

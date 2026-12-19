@@ -153,16 +153,38 @@ def build_controller(
     # match, nothing has claimed any GPIO pin yet.
     feed = vision if vision is not None else make_vision(cfg, clock=clock)
     hardware = build_hardware(cfg, clock=clock)
+    rec = recorder if recorder is not None else make_recorder(cfg, clock)
+    media = make_media(cfg, rec)
+    if media is not None and isinstance(feed, VisionWorker):
+        feed.on_frame = media.offer  # frames of the camera's single owner (no second camera open)
     return Controller(
         cfg,
         hardware,
         feed,
-        recorder if recorder is not None else make_recorder(cfg, clock),
+        rec,
         clock=clock,
         state_store=state_store if state_store is not None else make_state_store(cfg),
         notifier=notifier,
         status_writer=status_writer if status_writer is not None else make_status_writer(cfg),
+        media=media,
     )
+
+
+def make_media(cfg: BeeGuardConfig, recorder: EventRecorder):  # type: ignore[no-untyped-def]
+    """Event photos/clips (``[media] enabled``); None when disabled."""
+    if not cfg.media.enabled:
+        return None
+    from media.recorder import MediaRecorder
+    from media.store import MediaStore
+
+    m = cfg.media
+    store = MediaStore(
+        resolve_path(m.directory),
+        max_bytes=int(m.max_storage_mb * 2**20),
+        min_free_bytes=int(m.min_free_disk_mb * 2**20),
+        retention_s={"animal": m.retention_animal_days * 86400, "human": m.retention_human_days * 86400},
+    )
+    return MediaRecorder(cfg, store, recorder)
 
 
 def make_status_writer(cfg: BeeGuardConfig) -> StatusFileWriter | None:

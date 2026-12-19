@@ -18,6 +18,7 @@ Scenarios (times in seconds after start):
   (outputs are not verified safe with a human present until Stage 6)
 * ``human_during_deterrence`` boar deterred, a person appears at 7 s: unverified outputs off
 * ``camera_stall``  inference hangs at 3 s -> vision health fails -> FAULT
+* ``invalid_frames`` the boar is detected but the frames carry no image -> no media
 * ``sequence``      boar, then (after the cooldown) a person
 """
 
@@ -54,6 +55,7 @@ SCENARIOS: dict[str, list[tuple[float, float, str, float, tuple[float, float, fl
     "human_and_boar": [(2.5, 15, "person", 0.86, FAR_LEFT), (3, 15, "wild_boar", 0.9, CENTER)],
     "human_during_deterrence": [(3, 15, "wild_boar", 0.9, CENTER), (7, 15, "person", 0.86, FAR_LEFT)],
     "camera_stall": [],
+    "invalid_frames": [(3, 15, "wild_boar", 0.91, CENTER)],  # detections, but no usable image
     "sequence": [(3, 15, "wild_boar", 0.91, CENTER), (50, 62, "person", 0.88, FAR_LEFT)],
 }
 PIR_AT = {"sequence": [2.0, 49.0], "idle": []}  # idle: no motion at all
@@ -80,7 +82,13 @@ def run(cfg_paths: list[str], scenario: str, duration: float) -> int:
         return 2
     t0 = time.monotonic()
     detector = make_detector(scenario, t0)
-    worker = VisionWorker(MockFrameSource(frame_interval_s=0.2), detector)
+    from media.synthetic import scene
+
+    def image(i: int):  # type: ignore[no-untyped-def]
+        # synthetic frames stamped "BEEGUARD SIMULASYON" (media can never pass for field footage)
+        return None if scenario == "invalid_frames" else scene(i / 10.0, label=scenario)
+
+    worker = VisionWorker(MockFrameSource(frame_interval_s=0.1, image_factory=image), detector)
     ctrl: Controller = build_controller(cfg, vision=worker)
     pir = ctrl._hw.pir._input  # noqa: SLF001  (mock input only)
 

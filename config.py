@@ -147,10 +147,57 @@ class HumanSafetyConfig:
     notify: bool = True  # record human_detected / human_cleared (no positions)
     notify_min_confidence: float = 0.5  # notification threshold (safety reacts from human_min_confidence)
     track: bool = True  # follow a human when no animal is targeted (real HW: permissions.human_tracking)
-    share_images: bool = False  # snapshot of a human event for the owner (bridge upload)
+    share_images: bool = False  # TRANSFER of human photos/videos to the owner (collection: media.capture_human)
     light_with_human_validated: bool = False  # Stage 6: projector safe with a human in view
     siren_with_human_validated: bool = False  # Stage 6: sound level / exposure distance verified
     light_beam_clearance: float = 0.25  # PLACEHOLDER: min. image distance human <-> boresight
+
+
+@dataclass(frozen=True)
+class MediaConfig:
+    """Event photos and short videos (Stage 5E). All values are PLACEHOLDERS (Stage 6).
+
+    Frames come from the vision worker (the camera's single owner); encoding runs in
+    a media thread and an ffmpeg child process, never in the control loop.
+    """
+
+    enabled: bool = False
+    directory: str = "state/media"
+    capture_animal: bool = True
+    capture_human: bool = False  # collection of human images on the device (privacy: off)
+    # photo
+    photo_enabled: bool = True
+    photo_max_width: int = 1280  # downscale larger frames (0 = keep)
+    photo_jpeg_quality: int = 85
+    photo_max_kb: int = 800  # quality is lowered until the JPEG fits
+    photo_window_s: float = 2.0  # pick the sharpest qualifying frame within this window
+    photo_min_sharpness: float = 15.0  # Laplacian variance (small gray image); 0 = off
+    # video
+    video_enabled: bool = True
+    pre_s: float = 5.0
+    post_s: float = 15.0
+    max_s: float = 30.0
+    video_width: int = 640
+    video_height: int = 480
+    video_fps: int = 10
+    video_codec: str = "libx264"  # Pi 4 hardware: "h264_v4l2m2m" (verify in Stage 6)
+    video_crf: int = 28
+    video_preset: str = "veryfast"
+    video_threads: int = 1
+    video_max_mb: float = 20.0
+    ffmpeg_path: str = ""  # "" = ffmpeg on PATH, else imageio-ffmpeg if installed
+    # pre-event ring buffer (JPEG-compressed frames at video size)
+    buffer_jpeg_quality: int = 80
+    buffer_max_mb: float = 16.0
+    frame_queue: int = 8  # worker -> media thread hand-off (frames dropped when full)
+    # limits
+    min_interval_s: float = 60.0  # no new media session of the same kind sooner
+    max_events_per_hour: int = 12
+    max_storage_mb: float = 500.0
+    min_free_disk_mb: float = 500.0
+    retention_animal_days: float = 30.0
+    retention_human_days: float = 7.0
+    keep_uploaded: bool = False  # delete local files once the backend has them
 
 
 @dataclass(frozen=True)
@@ -176,7 +223,8 @@ class BridgeConfig:
     # Windows development has no NTP status: treat "unknown" as synced (never on the Pi)
     assume_clock_synced_if_unknown: bool = False
     firmware_version: str = "beeguard-firmware-0.5"
-    upload_snapshots: bool = False  # real image upload stays off (Stage 5 decision)
+    upload_media: bool = False  # animal photos/videos -> backend (human media: human_safety.share_images)
+    media_retry_limit: int = 12  # give up a media upload after this many failed attempts
 
 
 @dataclass(frozen=True)
@@ -398,6 +446,7 @@ class BeeGuardConfig:
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
     human_safety: HumanSafetyConfig = field(default_factory=HumanSafetyConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
+    media: MediaConfig = field(default_factory=MediaConfig)
     persistence: PersistenceConfig = field(default_factory=PersistenceConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     aiming: AimingConfig = field(default_factory=AimingConfig)
@@ -908,6 +957,31 @@ def _parse_human_safety(t: dict[str, Any]) -> HumanSafetyConfig:
     return cfg
 
 
+def _parse_media(t: dict[str, Any]) -> MediaConfig:
+    cfg = _parse_flat(t, MediaConfig, "media")
+    if not cfg.directory:
+        raise ConfigError("media.directory is required")
+    for name in ("photo_window_s", "post_s", "max_s", "video_max_mb", "buffer_max_mb",
+                 "max_storage_mb", "retention_animal_days", "retention_human_days"):
+        _positive(getattr(cfg, name), f"media.{name}")
+    for name in ("pre_s", "min_interval_s", "min_free_disk_mb", "photo_min_sharpness"):
+        _positive(getattr(cfg, name), f"media.{name}", allow_zero=True)
+    if cfg.pre_s + cfg.post_s > cfg.max_s:
+        raise ConfigError("media.pre_s + media.post_s must be <= media.max_s")
+    if not 1 <= cfg.video_fps <= 30:
+        raise ConfigError("media.video_fps must be 1..30")
+    for name in ("photo_jpeg_quality", "buffer_jpeg_quality"):
+        if not 10 <= getattr(cfg, name) <= 100:
+            raise ConfigError(f"media.{name} must be 10..100")
+    if cfg.video_width < 160 or cfg.video_height < 120 or cfg.video_width % 2 or cfg.video_height % 2:
+        raise ConfigError("media.video_width/height must be even and at least 160x120")
+    if not 0 <= cfg.video_crf <= 51 or cfg.video_threads < 1 or cfg.frame_queue < 1:
+        raise ConfigError("media.video_crf 0..51, video_threads >= 1, frame_queue >= 1")
+    if cfg.max_events_per_hour < 1 or cfg.photo_max_kb < 20:
+        raise ConfigError("media.max_events_per_hour >= 1, photo_max_kb >= 20")
+    return cfg
+
+
 def _parse_bridge(t: dict[str, Any]) -> BridgeConfig:
     cfg = _parse_flat(t, BridgeConfig, "bridge")
     if not cfg.backend_url.startswith(("http://", "https://")):
@@ -1085,6 +1159,7 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
         permissions=_parse_permissions(_table(raw, "permissions", "")),
         human_safety=_parse_human_safety(_table(raw, "human_safety", "")),
         bridge=_parse_bridge(_table(raw, "bridge", "")),
+        media=_parse_media(_table(raw, "media", "")),
         persistence=_parse_persistence(_table(raw, "persistence", "")),
         telemetry=_parse_telemetry(_table(raw, "telemetry", "")),
         aiming=_parse_aiming(_table(raw, "aiming", "")),

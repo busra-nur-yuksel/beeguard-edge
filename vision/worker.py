@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Protocol
+from typing import Callable, Protocol
 
 from hardware.interfaces import DEFAULT_CLOCK, Clock, HealthStatus
 from vision.camera import FrameSource
 from vision.detector import Detector
 from vision.quality import FrameQualityChecker
-from vision.types import DetectorOutput, VisionResult
+from vision.types import DetectorOutput, Frame, VisionResult
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +72,10 @@ class VisionWorker:
         self.frames_processed = 0
         self.frames_rejected = 0
         self.errors = 0
+        # Stage 5E: usable frames + detections are handed to the media recorder
+        # (non-blocking; the camera keeps a single owner: this worker).
+        self.on_frame: Callable[[Frame, VisionResult], None] | None = None
+        self.tap_errors = 0
 
     # ---- controller-facing API (never blocks) -----------------------------
 
@@ -190,6 +194,7 @@ class VisionWorker:
         self._step_started = started
         with self._lock:
             epoch = self._epoch
+        frame: Frame | None = None
         try:
             if not self._source_open:
                 self._source.open()
@@ -243,6 +248,13 @@ class VisionWorker:
         with self._lock:
             if self._active.is_set() and epoch == self._epoch:
                 self._latest = result
+        tap = self.on_frame
+        if tap is not None and result.ok and frame is not None:
+            try:
+                tap(frame, result)
+            except Exception:  # media must never disturb capture/inference
+                self.tap_errors += 1
+                log.exception("frame tap failed")
         return result
 
     def _close_source(self) -> None:

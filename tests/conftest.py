@@ -82,12 +82,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="run opt-in tests against REAL hardware (user supervision required)",
     )
+    parser.addoption(
+        "--run-backend",
+        action="store_true",
+        default=False,
+        help="run opt-in end-to-end tests against the local Docker backend (E:\beeguard)",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--run-physical"):
-        return
-    skip = pytest.mark.skip(reason="physical test: needs --run-physical and a supervised Pi")
+    skip_physical = pytest.mark.skip(reason="physical test: needs --run-physical and a supervised Pi")
+    skip_backend = pytest.mark.skip(reason="end-to-end test: needs --run-backend and the local Docker backend")
     for item in items:
-        if "physical" in item.keywords:
-            item.add_marker(skip)
+        if "physical" in item.keywords and not config.getoption("--run-physical"):
+            item.add_marker(skip_physical)
+        if "backend" in item.keywords and not config.getoption("--run-backend"):
+            item.add_marker(skip_backend)

@@ -9,4 +9,5 @@ testpaths = ["tests"]
 markers = [
     "physical: test against REAL hardware; opt-in with --run-physical, user supervision required",
     "model: real YOLO inference; skipped automatically if ultralytics or model files are missing",
+    "backend: end-to-end against the local Docker backend (mobile platform); opt-in with --run-backend",
 ]

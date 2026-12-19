@@ -1,0 +1,57 @@
+# Overlay: local simulation of the backend / mobile integration (Stage 5C).
+# MOCK hardware only (nothing physical is switched). No secrets in this file:
+# the device key lives in state/sim/bridge_credentials.json (gitignored), created by
+#   python tools/bridge_credentials.py --devices E:\beeguard\simulator\devices.json --name SIM-DEMO-1
+#
+#   python tools/simulate.py --config configs/sim_bridge.toml --scenario boar
+#   python bridge_main.py   --config configs/sim_bridge.toml
+
+[system]
+mode = "mock"
+
+[pir]
+warmup_s = 0.0
+min_event_interval_s = 2.0
+
+[controller]
+cooldown_s = 20.0            # short for the demo (PLACEHOLDER as in default.toml)
+detecting_timeout_s = 20.0
+max_tracking_s = 30.0
+
+[deterrence]
+enabled = true               # simulated actuators only (mock relays)
+
+[deterrence.species.wild_boar]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 2
+
+[deterrence.species.bear]
+allowed = true
+min_confidence = 0.6
+light_s = 5.0
+siren_s = 3.0
+priority = 3
+
+[events]
+directory = "logs/sim"
+
+[persistence]
+state_file = "state/sim/beeguard_state.json"
+
+[telemetry]
+device_id = "sim-demo-1"
+status_file = "state/sim/status.json"
+status_interval_s = 5.0
+
+[bridge]
+enabled = true
+backend_url = "http://localhost:8000"   # local Docker stack; https is required on the field profile
+credentials_file = "state/sim/bridge_credentials.json"
+queue_path = "state/sim/bridge_queue.sqlite3"
+heartbeat_interval_s = 10.0
+status_stale_s = 20.0
+poll_interval_s = 0.5
+assume_clock_synced_if_unknown = true    # Windows has no NTP status; refused on the field profile

@@ -119,15 +119,38 @@ class ControllerConfig:
 class PermissionsConfig:
     """Explicit opt-ins for REAL hardware (ignored for mock / dry-run actuators).
 
-    Each is independent: autonomous servo motion, automatic projector,
-    automatic siren. The siren additionally needs validated human detection
-    and a validated surrounding (the siren is omnidirectional, the camera is not).
+    Each is independent: autonomous servo motion (animal aiming, search,
+    homing), servo tracking of humans, automatic projector, automatic siren.
+    The siren additionally needs validated human detection and a validated
+    surrounding (the siren is omnidirectional, the camera is not).
     """
 
     servo_motion: bool = False
+    human_tracking: bool = False  # follow a human with the platform (also needs servo_motion)
     light: bool = False
     siren: bool = False
     siren_environment_validated: bool = False
+
+
+@dataclass(frozen=True)
+class HumanSafetyConfig:
+    """Behaviour when a human is detected (user decision, 19 Dec 2026).
+
+    * A human alone never switches the projector or the siren on.
+    * Human notification, human tracking and animal deterrence are independent.
+    * Animal tracking has priority when a human and an animal are visible.
+    * An output may keep running (or start) with a human in view ONLY if its
+      human-safety conditions were verified (Stage 6: siren sound level and
+      exposure distance, projector glare); otherwise that output is switched off.
+    """
+
+    notify: bool = True  # record human_detected / human_cleared (no positions)
+    notify_min_confidence: float = 0.5  # notification threshold (safety reacts from human_min_confidence)
+    track: bool = True  # follow a human when no animal is targeted (real HW: permissions.human_tracking)
+    share_images: bool = False  # snapshot of a human event for the owner (bridge upload)
+    light_with_human_validated: bool = False  # Stage 6: projector safe with a human in view
+    siren_with_human_validated: bool = False  # Stage 6: sound level / exposure distance verified
+    light_beam_clearance: float = 0.25  # PLACEHOLDER: min. image distance human <-> boresight
 
 
 @dataclass(frozen=True)
@@ -318,9 +341,8 @@ class AimingConfig:
     max_pose_lag_s: float = 2.0  # older frames cannot be latency-compensated -> ignored
     servo_lag_s: float = 0.0  # real servo lags the command by this much (measure in Stage 5)
     home_on_idle: bool = True
-    freeze_on_human: bool = True  # kept for compatibility; motion is ALWAYS frozen for humans
-    human_hold_s: float = 5.0  # no automatic motion for this long after the last human ...
-    human_clear_frames: int = 3  # ... and until this many fresh frames show no human
+    human_hold_s: float = 5.0  # "human present" lasts this long after the last human ...
+    human_clear_frames: int = 3  # ... and until this many fresh checked frames show no human
 
 
 @dataclass(frozen=True)
@@ -346,6 +368,7 @@ class BeeGuardConfig:
     events: EventsConfig = field(default_factory=EventsConfig)
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
+    human_safety: HumanSafetyConfig = field(default_factory=HumanSafetyConfig)
     persistence: PersistenceConfig = field(default_factory=PersistenceConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     aiming: AimingConfig = field(default_factory=AimingConfig)
@@ -847,6 +870,15 @@ def _parse_permissions(t: dict[str, Any]) -> PermissionsConfig:
     return _parse_flat(t, PermissionsConfig, "permissions")
 
 
+def _parse_human_safety(t: dict[str, Any]) -> HumanSafetyConfig:
+    cfg = _parse_flat(t, HumanSafetyConfig, "human_safety")
+    if not 0.0 < cfg.notify_min_confidence <= 1.0:
+        raise ConfigError("human_safety.notify_min_confidence must be in (0, 1]")
+    if not 0.0 < cfg.light_beam_clearance <= 1.0:
+        raise ConfigError("human_safety.light_beam_clearance must be in (0, 1]")
+    return cfg
+
+
 def _parse_persistence(t: dict[str, Any]) -> PersistenceConfig:
     cfg = _parse_flat(t, PersistenceConfig, "persistence")
     if cfg.enabled and not cfg.state_file:
@@ -906,8 +938,6 @@ def _parse_aiming(t: dict[str, Any]) -> AimingConfig:
     _positive(cfg.human_hold_s, f"{w}.human_hold_s", allow_zero=True)
     if cfg.human_clear_frames < 1:
         raise ConfigError(f"{w}.human_clear_frames must be >= 1")
-    if not cfg.freeze_on_human:
-        raise ConfigError(f"{w}.freeze_on_human cannot be disabled (safety requirement)")
     return cfg
 
 
@@ -969,6 +999,8 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
         raise ConfigError("aiming.max_off_target_s must not exceed deterrence.max_session_s")
     if (cfg.actuators_live or cfg.system.profile == "field") and cfg.relay.heartbeat_timeout_s <= 0:
         raise ConfigError("relay.heartbeat_timeout_s must be > 0 on real actuators / field profile")
+    if cfg.human_safety.notify_min_confidence < cfg.vision.human_min_confidence:
+        raise ConfigError("human_safety.notify_min_confidence must be >= vision.human_min_confidence")
     if cfg.aiming.human_hold_s < cfg.controller.target_lost_s:
         raise ConfigError("aiming.human_hold_s must be >= controller.target_lost_s")
     if cfg.controller.loop_stall_warn_s <= cfg.controller.loop_period_s:
@@ -1000,6 +1032,7 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
         events=_parse_events(_table(raw, "events", "")),
         tracking=_parse_tracking(_table(raw, "tracking", "")),
         permissions=_parse_permissions(_table(raw, "permissions", "")),
+        human_safety=_parse_human_safety(_table(raw, "human_safety", "")),
         persistence=_parse_persistence(_table(raw, "persistence", "")),
         telemetry=_parse_telemetry(_table(raw, "telemetry", "")),
         aiming=_parse_aiming(_table(raw, "aiming", "")),

@@ -98,8 +98,18 @@ gc_freeze = true             # after startup: exclude the loaded models from gar
                              # scans (full GC pauses all threads; measured up to 0.48 s)
 loop_stall_warn_s = 0.5      # tick-to-tick gap logged as a "loop_stall" event
 
+[human_safety]               # user decision 19 Dec 2026 (see README "İnsan güvenliği")
+notify = true                # human_detected / human_cleared events -> owner notification (no positions)
+notify_min_confidence = 0.5  # notification threshold; safety already reacts at vision.human_min_confidence
+track = true                 # follow a human when no animal is targeted (real HW: permissions.human_tracking)
+share_images = false         # snapshot of a human event for the owner (bridge upload)
+light_with_human_validated = false  # Stage 6: projector verified safe with a human in view
+siren_with_human_validated = false  # Stage 6: siren sound level + exposure distance verified
+light_beam_clearance = 0.25  # PLACEHOLDER: human must be this far (image fraction) from the boresight
+
 [permissions]                # REAL hardware only (mock/dry-run actuators are simulated)
 servo_motion = false         # autonomous pan-tilt motion (aim, search, homing)
+human_tracking = false       # follow a detected human with the platform (also needs servo_motion)
 light = false                # automatic projector
 siren = false                # automatic siren; ALSO needs the two validations below
 siren_environment_validated = false  # siren is omnidirectional, the camera is not
@@ -239,9 +249,8 @@ max_off_target_s = 1.0       # deterrence stops if aiming is lost this long
 max_pose_lag_s = 2.0         # frames older than this are not used for aiming
 servo_lag_s = 0.0            # real servo lags the command by this much (MEASURE in Stage 5)
 home_on_idle = true          # return to center (rate-limited) in IDLE / COOLDOWN
-freeze_on_human = true       # cannot be disabled: no automatic motion while a human is visible
-human_hold_s = 5.0           # ... and for this long after the last human detection,
-human_clear_frames = 3       # ... and until this many fresh frames show no human
+human_hold_s = 5.0           # "human present" lasts this long after the last human detection,
+human_clear_frames = 3       # ... and until this many fresh checked frames show no human
 
 [search]                     # only after losing a target BEFORE deterrence
 enabled = true

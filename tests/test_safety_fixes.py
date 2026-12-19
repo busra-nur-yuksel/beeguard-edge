@@ -35,30 +35,30 @@ def test_human_stopping_deterrence_does_not_move_platform(clock) -> None:  # typ
         sim.step()
     sim.add(Body(HUMAN, az=5.0, el=0.0, confidence=0.6))
     sim.step()
-    assert h.ctrl.state is State.COOLDOWN and h.ctrl.human_lock
+    assert h.ctrl.state is State.COOLDOWN and h.ctrl.human_present
     pan = h.hw.pan_tilt.pan.current_logical
     writes = servo_writes(h)
     h.tick(0.5, n=40)  # whole cooldown and beyond: no vision, human status unknown
     assert h.ctrl.state is State.IDLE
     assert h.hw.pan_tilt.pan.current_logical == pan  # no homing behind a human's back
     assert servo_writes(h) == writes
-    assert h.rec.of_type("human_lock_engaged")
+    assert h.rec.of_type("human_safety_engaged")
 
 
-def test_human_lock_released_only_by_clear_frames_after_hold(clock) -> None:  # type: ignore[no-untyped-def]
+def test_human_mode_released_only_by_clear_frames_after_hold(clock) -> None:  # type: ignore[no-untyped-def]
     h = Harness(clock, sim_cfg(deterrence={"enabled": False}, pir={"min_event_interval_s": 0.5},
                                controller={"detecting_timeout_s": 20.0}))
     h.motion()
     h.frames(det(HUMAN, 0.6), n=2)
-    assert h.ctrl.human_lock
+    assert h.ctrl.human_present
     h.frames(n=3, dt=0.2)  # clear frames, but the hold time (5 s) has not passed
-    assert h.ctrl.human_lock
+    assert h.ctrl.human_present
     h.frames(n=25, dt=0.2)  # 5 s of human-free frames
-    assert not h.ctrl.human_lock
-    assert h.rec.of_type("human_lock_released")
+    assert not h.ctrl.human_present
+    assert h.rec.of_type("human_safety_released")
 
 
-def test_deferred_homing_after_lock_release(clock) -> None:  # type: ignore[no-untyped-def]
+def test_deferred_homing_after_human_mode_release(clock) -> None:  # type: ignore[no-untyped-def]
     h = Harness(clock, sim_cfg(controller={"cooldown_s": 1.0}, pir={"min_event_interval_s": 0.5}))
     sim = WorldSim(h)
     boar = sim.add(Body(BOAR, az=10.0, el=0.0))
@@ -73,12 +73,12 @@ def test_deferred_homing_after_lock_release(clock) -> None:  # type: ignore[no-u
     human.visible = boar.visible = False
     h.motion()  # next wake: human-free frames
     sim.run(7.0)
-    assert not h.ctrl.human_lock
+    assert not h.ctrl.human_present
     h.tick(0.1, n=20)  # back in IDLE: the deferred homing may run now
     assert abs(h.hw.pan_tilt.pan.current_logical) < 1e-6
 
 
-def test_unchecked_frames_never_release_the_lock(clock) -> None:  # type: ignore[no-untyped-def]
+def test_unchecked_frames_never_release_human_mode(clock) -> None:  # type: ignore[no-untyped-def]
     cfg = sim_cfg(deterrence={"enabled": False},
                   vision={"human_model": {"enabled": True, "path": "models/yolo11n.pt"}})
     h = Harness(clock, cfg)
@@ -88,14 +88,14 @@ def test_unchecked_frames_never_release_the_lock(clock) -> None:  # type: ignore
     for _ in range(40):  # 8 s of frames the human detector did NOT check
         h.vision.push(human_checked=False)
         h.tick(0.2)
-    assert h.ctrl.human_lock
+    assert h.ctrl.human_present
 
 
-def test_human_below_threshold_does_not_lock(clock) -> None:  # type: ignore[no-untyped-def]
+def test_human_below_threshold_does_not_engage_human_mode(clock) -> None:  # type: ignore[no-untyped-def]
     h = Harness(clock)
     h.motion()
     h.frames(det(BOAR), det(HUMAN, 0.1), n=3)
-    assert not h.ctrl.human_lock
+    assert not h.ctrl.human_present
 
 
 # ---- Y4: separate permission for real servo motion ------------------------------------------

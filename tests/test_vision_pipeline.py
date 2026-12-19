@@ -148,13 +148,14 @@ def test_missing_human_check_during_deterrence_switches_off(clock) -> None:  # t
     assert h.rec.of_type("deterrence_stopped")[-1].data["reason"] == "human check missing"
 
 
-def test_human_found_by_safety_model_blocks(clock) -> None:  # type: ignore[no-untyped-def]
+def test_human_found_by_safety_model_keeps_outputs_off(clock) -> None:  # type: ignore[no-untyped-def]
+    # Updated 19 Dec 2026: the boar is still tracked (animal priority), outputs stay off.
     h = Harness(clock, sim_cfg(vision=HUMAN_MODEL))
     h.motion()
     for _ in range(6):
         h.vision.push(det(BOAR), det(HUMAN, 0.3), human_checked=True)
         h.tick(0.2)
-    assert h.ctrl.state is State.DETECTING
+    assert h.ctrl.human_present
     assert not h.relay_low_ever()
 
 

@@ -15,7 +15,7 @@ def test_defaults_are_placeholders_and_uncalibrated() -> None:
     assert a.calibrated is False
     assert (a.hfov_deg, a.vfov_deg, a.pan_sign, a.tilt_sign) == (62.2, 48.8, 1, 1)
     assert a.deadband_deg < a.resume_deg < a.on_target_deg
-    assert a.freeze_on_human and a.home_on_idle
+    assert a.home_on_idle and a.human_hold_s >= 1.0
     assert cfg.events.telemetry_interval_s == 1.0
     assert cfg.unvalidated_aiming_items() == []  # deterrence disabled -> not required
 

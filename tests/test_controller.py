@@ -199,7 +199,9 @@ def test_low_confidence_never_deters(clock) -> None:  # type: ignore[no-untyped-
     assert not h.relay_low_ever()
 
 
-@pytest.mark.parametrize("blocker", [det(HUMAN, 0.3), det("unknown_thing", 0.5), det(HEDGEHOG, 0.5)])
+# Human removed from this list on 19 Dec 2026: humans no longer block the frame
+# (user decision); see test_human_does_not_block_confirmation_but_keeps_outputs_off.
+@pytest.mark.parametrize("blocker", [det("unknown_thing", 0.5), det(HEDGEHOG, 0.5)])
 def test_blockers_prevent_confirmation(clock, blocker) -> None:  # type: ignore[no-untyped-def]
     h = Harness(clock)
     h.motion()
@@ -218,11 +220,21 @@ def test_human_below_threshold_does_not_block(clock) -> None:  # type: ignore[no
     assert h2.ctrl.state is State.DETERRENCE
 
 
-def test_human_during_tracking_returns_to_detecting(clock) -> None:  # type: ignore[no-untyped-def]
+def test_human_does_not_block_confirmation_but_keeps_outputs_off(clock) -> None:  # type: ignore[no-untyped-def]
+    h = Harness(clock)
+    h.motion()
+    h.frames(det(BOAR), det(HUMAN, 0.3), n=10)
+    assert h.ctrl.state is State.TRACKING  # animal priority
+    assert not h.relay_low_ever()
+    assert h.rec.of_type("deterrence_denied")[-1].data["reason"].startswith("human present:")
+
+
+def test_human_during_tracking_keeps_tracking_without_outputs(clock) -> None:  # type: ignore[no-untyped-def]
+    # Updated 19 Dec 2026: previously -> DETECTING; now the animal stays tracked.
     h = Harness(clock)
     h.to_tracking()
-    h.frames(det(BOAR), det(HUMAN, 0.4))
-    assert h.ctrl.state is State.DETECTING
+    h.frames(det(BOAR), det(HUMAN, 0.4), n=5)
+    assert h.ctrl.state is State.TRACKING
     assert not h.relay_low_ever()
 
 
@@ -233,8 +245,8 @@ def test_human_during_deterrence_switches_off_immediately(clock) -> None:  # typ
     h.vision.push(det(BOAR), det(HUMAN, 0.3))
     h.tick(0.01)
     assert h.outputs_off()
-    assert h.ctrl.state is State.COOLDOWN
-    assert h.rec.of_type("deterrence_stopped")[-1].data["reason"].startswith("blocked: human")
+    assert h.ctrl.state is State.COOLDOWN  # no output verified safe with a human (default)
+    assert h.rec.of_type("deterrence_stopped")[-1].data["reason"].startswith("human present:")
 
 
 def test_deterrence_disabled_only_tracks(clock) -> None:  # type: ignore[no-untyped-def]

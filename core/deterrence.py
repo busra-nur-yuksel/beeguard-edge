@@ -33,6 +33,7 @@ class DeterrenceSession:
         self._deadline: float | None = None
         self.started_at: float | None = None
         self.label: str | None = None
+        self.cut: dict[str, str] = {}  # outputs switched off early by the controller (reason)
 
     @property
     def running(self) -> bool:
@@ -49,6 +50,7 @@ class DeterrenceSession:
         now = self._clock()
         self.started_at = now
         self.label = label
+        self.cut = {}
         planned = {n: min(d, self._max_session_s) for n, d in durations.items() if d > 0}
         if not planned:
             raise ValueError("deterrence session without any output")
@@ -70,6 +72,22 @@ class DeterrenceSession:
                 self._outputs[name].deactivate("session time")
                 del self._ends[name]
 
+    def active_outputs(self) -> list[str]:
+        """Outputs of this session that are still planned and ON."""
+        return [n for n in self._ends if self._outputs[n].is_active]
+
+    def stop_output(self, name: str, reason: str) -> bool:
+        """Switch ONE output OFF for the rest of the session (never back on: no strobe).
+
+        Returns True if it was part of the running plan. Raises on relay failure.
+        """
+        if name not in self._ends:
+            return False
+        del self._ends[name]
+        self.cut[name] = reason
+        self._outputs[name].deactivate(reason)
+        return True
+
     def finished(self) -> bool:
         if not self.running:
             return True
@@ -87,6 +105,8 @@ class DeterrenceSession:
         early = [n for n, end in self._ends.items() if now < end and not self._outputs[n].is_active]
         if early:
             return "outputs switched off early by relay protection: " + ", ".join(early)
+        if self.cut:
+            return "completed (switched off for human safety: " + ", ".join(sorted(self.cut)) + ")"
         return "completed"
 
     def stop(self, reason: str) -> list[str]:

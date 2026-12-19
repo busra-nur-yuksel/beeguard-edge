@@ -65,13 +65,13 @@ ServoKit(channels=16), servo[0] pan, servo[1] tilt. Manuel testte 75, 105, 90 de
 3. YOLO ile tehdit sınıflandırması, güven skoru ve bounding box üret.
 4. Hedef doğrulama ve önceliklendirme; tek kareye dayanarak caydırma başlatma.
 5. Kamera koordinatlarını kalibre edilmiş pan/tilt kontrolüne dönüştür. Kamera montajı, görüş alanı, eksen yönleri ve projektör hizası ölçülmeden kesin dönüşüm varsayma.
-6. Güvenli hedef ve geçerli politika varsa sınırlı süreli caydırma uygula; hedef kaybı, hata, timeout veya insan algısında çıkışları kapat.
+6. Güvenli hedef ve geçerli politika varsa sınırlı süreli caydırma uygula; hedef kaybı, hata veya timeout durumunda çıkışları kapat. İnsan algısında, güvenliği doğrulanmamış her çıkışı kapat.
 7. Cooldown, olay kaydı, izleme ve bekleme durumuna dönüş.
 
 Önerilen durum makinesi: IDLE, DETECTING, TRACKING, DETERRENCE, COOLDOWN, FAULT, SHUTDOWN. Geçişler test edilebilir ve açık olmalı. PIR tek başına siren/ışık tetiklemez. Kamera yoksa gerçek caydırma devre dışı; mock testleri fiziksel çıkışları varsayılan olarak çalıştırmaz.
 
 ## 6. Algılama ve caydırma gereksinimleri
-Kullanıcının özel YOLO modeli hedeflenen 5 hayvan sınıfı için eğitilmiştir; yeniden eğitim yapılmayacaktır. Model dosyası ve sınıf isimleri entegrasyon aşamasında (Aşama 3) sağlanacaktır; o zamana kadar sınıf eşlemesi yapılandırılabilir kalır. Pi 4 üzerinde performans ölçmeden FPS veya model boyutu garantileme; kayıtlı videolarla FPS, çıkarım gecikmesi, CPU, RAM ve işlemci sıcaklığı ölçülecek, kamera düzelince canlı görüntü ve uçtan uca gecikme ayrıca test edilecek. Daha önce listelenen aday sınıflar: ayı, yaban domuzu, sansar, porsuk, kirpi, tilki/köpek, insan, kemirgen (hangi 5 sınıfın modelde olduğu henüz bildirilmedi). Özel modelin insan algılama yeteneği ayrıca doğrulanacaktır; doğrulanmadan insan yokluğu varsayılmaz. Bilinmeyen sınıf ve düşük güven durumunda caydırma yok. İnsan algısında caydırma yapılmaz (siren ve otomatik caydırıcı ışık kapalı); kayıt/bildirim tercih edilir. İnsan görüntülerinin kalıcı kaydı varsayılan olarak kapalıdır. İnsan ve hayvan aynı karedeyse güvenlik önceliklidir.
+Kullanıcının özel YOLO modeli hedeflenen 5 hayvan sınıfı için eğitilmiştir; yeniden eğitim yapılmayacaktır. Model dosyası ve sınıf isimleri entegrasyon aşamasında (Aşama 3) sağlanacaktır; o zamana kadar sınıf eşlemesi yapılandırılabilir kalır. Pi 4 üzerinde performans ölçmeden FPS veya model boyutu garantileme; kayıtlı videolarla FPS, çıkarım gecikmesi, CPU, RAM ve işlemci sıcaklığı ölçülecek, kamera düzelince canlı görüntü ve uçtan uca gecikme ayrıca test edilecek. Daha önce listelenen aday sınıflar: ayı, yaban domuzu, sansar, porsuk, kirpi, tilki/köpek, insan, kemirgen (hangi 5 sınıfın modelde olduğu henüz bildirilmedi). Özel modelin insan algılama yeteneği ayrıca doğrulanacaktır; doğrulanmadan insan yokluğu varsayılmaz. Bilinmeyen sınıf ve düşük güven durumunda caydırma yok. Yalnızca insan algılandığında caydırma yapılmaz (siren ve projektör kapalı); kayıt/bildirim yapılır. İnsan görüntülerinin kalıcı kaydı ve aktarımı varsayılan olarak kapalıdır. İnsan ve hayvan aynı karedeyse hayvan takibi önceliklidir, caydırıcılar ise yalnızca insan güvenliği doğrulanmışsa çalışır (ayrıntı: 6a, 19 Aralık 2026 nihai insan güvenliği kararı).
 
 Mevcut prototipte bütün uygun hayvanlar için aynı 12 V siren kullanılır. Hayvan türüne özel ses dosyaları, ultrason, ses frekansı üretimi veya ışık parlaklığı kontrolü mevcut donanımın yeteneği değildir. Röleyle hızlı strobe üretme. Işık/ses süreleri, cooldown, güven eşikleri ve izin verilen açı aralıkları yapılandırılabilir; doğrulanmamış değerler saha kullanımına açılmaz. Hayvan türlerine göre caydırma izinleri ve süreleri yapılandırılabilir olur; doğrulanmamış caydırma politikaları gerçek donanımda etkinleştirilmez. Kamera çalışmıyorsa veya görüntü güvenilir değilse otomatik caydırma yapılmaz. Süresiz aktivasyon yasak; monotonic clock ve bağımsız zaman aşımı mekanizması tasarla. Arı stresi ve hayvan refahı açısından saha parametreleri ayrıca onaylanmalı.
 
@@ -90,9 +90,9 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
 - Mevcut prototipte tek tip siren ve aç/kapa kontrollü projektör kullanılır.
 - Denetim sonrası kararlar (19 Aralık 2026):
   - K1: systemd watchdog (`Type=notify`, `WatchdogSec`, `ExecStopPost` ile `deploy/relays-off.sh`) ve BCM2835 donanım watchdog'u birlikte kullanılacak; dosyalar `deploy/` altında hazır, Pi'ye **uygulanmadı**. Harici güvenlik devresinin koruma sağladığı varsayılmaz.
-  - K2: GPIO/röle durumu (süreç dışı, boot, reset) Aşama 5'te fiziksel olarak doğrulanacak; gerekirse pull-up eklenecek. Şimdilik donanım değişikliği yok.
+  - K2: GPIO/röle durumu (süreç dışı, boot, reset) Aşama 6'da fiziksel olarak doğrulanacak; gerekirse pull-up eklenecek. Şimdilik donanım değişikliği yok.
   - Y5: Siren sistemde kalır. Gerçek donanımda projektör ve siren için ayrı izinler var (`[permissions] light`, `siren`); otomatik siren ayrıca `vision.human_detection_validated` ve `permissions.siren_environment_validated` gerektirir.
-  - İnsan algılandığında durum geçişleri dahil hiçbir otomatik servo hareketi yok (insan kilidi). Gerçek servo hareketi `permissions.servo_motion` ile ayrıca açılır; izin yoksa servolara hiç komut gitmez.
+  - ~~İnsan algılandığında hiçbir otomatik servo hareketi yok (insan kilidi).~~ 19 Aralık 2026 nihai insan güvenliği kararıyla değişti (aşağıda). Gerçek servo hareketi `permissions.servo_motion` ile ayrıca açılır; izin yoksa servolara hiç komut gitmez.
   - Kamera zaman damgası sensör zamanından alınır (Picamera2 `SensorTimestamp`); doğrulanamayan zaman damgalı kare reddedilir.
   - Kontrol döngüsü zamanlaması (19 Aralık 2026): yük altında görülen 0.42 sn'lik döngü aralığının iki nedeni bulundu.
     - Büyük heap'te tam GC duraklaması. Düzeltme: `controller.gc_freeze` ile başlangıç heap'i `gc.freeze()` ile dondurulur.
@@ -100,11 +100,20 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
     - Döngü aralığı `loop_stall` olayı ve `shutdown.max_loop_gap_s` ile izlenir. Test eşiği gevşetilmedi, sıkılaştırıldı: en uzun aralık < heartbeat süresinin yarısı ve ≥ 20 tick/sn, `TIME_SCALE` ölçeklemesi yok. Pi'deki değerler henüz ölçülmedi.
   - Hatalı veya artık geçersiz davranışı doğrulayan eski testler gerekçeli olarak güncellendi (commit mesajında listelendi).
   - YOLO modeli yeniden eğitilmeyecek; açık algılama konuları `docs/detection_todo.md`.
+- **İnsan güvenliği (nihai karar, 19 Aralık 2026; önceki "insan kilidi" kararının yerine geçer):**
+  - Yalnızca insan algılandığında siren ve projektör hiçbir zaman çalışmaz.
+  - İnsan algılandığında kamerayla servo takibi, mobil bildirim, olay kaydı ve görüntü aktarımı desteklenir. Her biri ayrı yönetilir: `[human_safety] track`, `notify`, `share_images`; gerçek donanımda ayrıca `permissions.human_tracking`. Gerçek donanım izinleri fiziksel doğrulama bitene kadar kapalıdır; `share_images` varsayılan olarak kapalıdır.
+  - İnsan ve hayvan aynı anda algılanırsa hayvan takibi önceliklidir; insan için ayrıca bildirim gönderilir. Onaylı bir hayvan hedefi varken veya çıkışlar açıkken platform insana dönmez.
+  - Hayvan caydırması sürerken insan algılanırsa caydırma koşulsuz durmaz. Her çıkış ayrı değerlendirilir: güvenlik koşulları doğrulanmış çıkış devam eder, doğrulanamayan çıkış kapanır ve o oturumda yeniden açılmaz.
+  - Güvenlik koşulları: siren için `siren_with_human_validated` (güvenli ses şiddeti ve maruz kalma mesafesi, Aşama 6); projektör için `light_with_human_validated` ve insanın ışın eksenine `light_beam_clearance` kadar uzak olması (yer tutucu değer). İkisi de varsayılan olarak `false`; bu yüzden Aşama 6'ya kadar insan görüldüğünde iki çıkış da kapanır.
+  - İnsan kontrolünden geçmemiş karede güvenlik doğrulanamaz; caydırma başlamaz veya kapanır.
+  - Watchdog, süre sınırları, cooldown, saatlik sınır, servo hız ve açı sınırları değişmedi. İnsan varken otomatik merkeze dönüş ve yeniden arama yapılmaz.
+- Geliştirme sırası değişikliği (19 Aralık 2026, kullanıcı onaylı): Teknik denetim ve hata düzeltme aşaması onaylandı. Sıra şöyle değişti: Aşama 5 mobil uygulama entegrasyonu (simülasyon), Aşama 6 fiziksel testler ve kalibrasyon, Aşama 7 uçtan uca sistem testleri. Daha önce "Aşama 5" olarak anılan fiziksel test işleri artık Aşama 6'dır. Mobil uygulamanın kaynak kodu kullanıcı tarafından verilecek; entegrasyon kodu, iki projenin mimarisi incelenip plan onaylanmadan yazılmaz.
 - Aşama 4 kararları (18 Aralık 2026):
   - Kapalı çevrimli yönelme: pinhole modeliyle piksel→açı, yakalama anındaki platform pozisyonuna göre gecikme telafisi, kazanç ≤ 1, kare başı adım sınırı, deadband (1°) < devam histerezisi (2°) < nişan toleransı (3°), iz merkezinde EMA. Tüm kalibrasyon değerleri yer tutucudur; `aiming.calibrated = false` iken gerçek donanımda caydırma reddedilir.
   - Hedefe nişan alınmadan (3 kare art arda) veya hedef mekanik menzil dışındayken caydırma yok. Caydırma sırasında takip sürer; nişan 1 sn kaybedilirse çıkışlar kapanır. Caydırma sırasında hedef değiştirilmez (kilit).
   - Hedef seçimi skor + histerezis (öncelik baskın); benzer hayvanlar arasında geçiş yapılmaz.
-  - Yeniden arama yalnızca caydırma öncesi kayıplarda, sınırlı süre/açı/hızla. Caydırma sırasında kayıpta COOLDOWN (hayvan kovalanmaz). İnsan görünürken platform hareket etmez. IDLE/COOLDOWN'da merkeze dönüş.
+  - Yeniden arama yalnızca caydırma öncesi kayıplarda, sınırlı süre/açı/hızla. Caydırma sırasında kayıpta COOLDOWN (hayvan kovalanmaz). İnsan görünürken yeniden arama ve merkeze dönüş yapılmaz (insan takibi için 19 Aralık 2026 kararına bakın). IDLE/COOLDOWN'da merkeze dönüş.
   - `status` olayı (şema `beeguard.status/1`) mobil uygulamaya aktarılabilecek biçimde; ağ entegrasyonu yok.
   - İnsan dedektörü çözünürlüğü (640/960/daha yüksek) Pi üzerinde ölçülecek; `human_detection_validated = false` kalır. Model yeniden eğitilmeyecek.
 - Aşama 3 kararları (18 Aralık 2026):
@@ -153,7 +162,14 @@ Donanım erişimini arayüz/adaptörlerle soyutla; gerçek ve mock backend aynı
 - Aşama 2: merkezi durum makinesi, zaman aşımı, cooldown, güvenli kapanış, simüle olaylarla entegrasyon testleri.
 - Aşama 3: kamera/video/mock kaynakları ve YOLO adaptörü, sınıf eşlemesi, performans ölçümü.
 - Aşama 4: hedef takibi, kamera/servo kalibrasyonu ve güvenli caydırma politikası.
-- Aşama 5: kullanıcı gözetiminde fiziksel testler, yüklü servo testi, eş zamanlı sistem testi ve saha güvenlik doğrulaması.
+- Aşama 5: mobil uygulama entegrasyonu. Simülasyon ortamında, fiziksel donanımın tamamlanması beklenmeden yapılır. Mevcut BeeGuard mobil uygulaması sıfırdan yazılmaz; tasarımı ve işlevleri mümkün olduğunca korunur. Önce iki projenin mimarisi incelenir, entegrasyon planı kullanıcıyla birlikte oluşturulur ve onaylanır, sonra kod yazılır. Bu aşamada gerçek donanım kontrolü etkinleştirilmez ve mevcut güvenlik mekanizmaları gevşetilmez. Onaylı plan (19 Aralık 2026):
+  - 5A veri sözleşmesi: status/2 → backend eşlemesi, `episode_id`, IDLE dahil periyodik durum özeti, saat senkronu.
+  - 5B bulut köprüsü: ayrı süreç, kalıcı ve sınırlı SQLite kuyruğu, backoff, idempotency, bayat durumda "sağlıklı" göndermeme.
+  - 5C backend ve mobil: U3 "güvende" düzeltmesi, U4 hayvan sınıfları, U11 cihaz başına rate limit, Docker yığınıyla uçtan uca simülasyon.
+  - 5D gelişmiş cihaz izleme: genişletilmiş heartbeat, migration, mobil cihaz detayı.
+  - Protokol HTTPS REST, mevcut FastAPI cihaz API'si; MQTT yok. Eski edge ajanı Pi'de çalıştırılmaz. Kamera, YOLO, PIR, servo, projektör ve sirenin tek yetkili kontrolcüsü bu donanım yazılımıdır. Mobil uygulamadan uzaktan aktüatör komutu yok. Gerçek görüntü yükleme kapalı. Canlı yayın Aşama 6 sonrasına ertelendi; simülasyon yayınıyla test edilir.
+- Aşama 6: kullanıcı gözetiminde fiziksel testler ve kalibrasyon: GPIO/röle boot ve reset durumu, yüklü servo testi, servo gecikmesi, kamera/Picamera2 doğrulaması, yönelme kalibrasyonu, Pi performans ölçümleri, `deploy/` dosyalarının uygulanması.
+- Aşama 7: uçtan uca sistem testleri. Pi, gerçek donanım ve mobil uygulama birlikte test edilir; eş zamanlı sistem testi ve saha güvenlik doğrulaması bu aşamadadır.
 
 Testler: active-low dönüşümü, açılış/kapanış OFF, hata/timeout OFF, insan/bilinmeyen sınıf engeli, düşük güven, açı sınırları, hedef kaybı, cooldown, mock izolasyonu, kamera kesintisi, tekrarlı PIR olayları. Testler donanım olmadan çalışabilmeli. Fiziksel testleri ayrı ve opt-in tut. Çalıştırılan testleri, sonuçları ve çalıştırılamayan testleri ayrı raporla.
 

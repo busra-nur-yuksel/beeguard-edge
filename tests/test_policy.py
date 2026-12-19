@@ -98,7 +98,6 @@ def test_assess_classifies_detections() -> None:
 @pytest.mark.parametrize(
     "d, reason",
     [
-        (det(HUMAN, 0.25), "human:person"),
         (det("cat", 0.3), "unknown:cat"),
         (det(HEDGEHOG, 0.4), "protected:hedgehog"),
     ],
@@ -109,10 +108,15 @@ def test_assess_blockers(d, reason) -> None:  # type: ignore[no-untyped-def]
     assert a.block_reason == reason
 
 
-def test_human_reason_wins_over_other_blockers() -> None:
+def test_humans_are_reported_separately_not_as_a_block() -> None:
+    # Updated 19 Dec 2026: humans no longer block (user decision); they are listed.
     cfg = sim_cfg()
-    a = assess_result(result(det("cat", 0.9), det(HUMAN, 0.3)), cfg.vision, cfg.deterrence.species)
-    assert a.block_reason == "human:person"
+    a = assess_result(result(det(BOAR), det(HUMAN, 0.25), det(HUMAN, 0.7)), cfg.vision,
+                      cfg.deterrence.species)
+    assert not a.blocked and a.best is not None and a.best.label == BOAR
+    assert a.human_present and [h.confidence for h in a.humans] == [0.7, 0.25]
+    b = assess_result(result(det("cat", 0.9), det(HUMAN, 0.3)), cfg.vision, cfg.deterrence.species)
+    assert b.block_reason == "unknown:cat" and b.human_present
 
 
 def test_weak_detections_are_ignored_not_blocking() -> None:
@@ -157,8 +161,11 @@ def test_confirmer_restarts_on_species_change_and_block() -> None:
     c.update(_assess(det(BADGER)))
     c2 = TargetConfirmer(confirm_frames=2, max_missed_frames=0)
     c2.update(_assess(det(BOAR)))
-    c2.update(_assess(det(BOAR), det(HUMAN, 0.9)))
+    c2.update(_assess(det(BOAR), det("cat", 0.9)))  # an unknown animal still resets
     assert c2.hits == 0
+    c3 = TargetConfirmer(confirm_frames=2, max_missed_frames=0)
+    c3.update(_assess(det(BOAR)))
+    assert c3.update(_assess(det(BOAR), det(HUMAN, 0.9))) is not None  # human: animal priority
 
 
 # ---- decision ------------------------------------------------------------------------

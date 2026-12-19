@@ -41,7 +41,14 @@ from core.events import EventRecorder
 from core.faults import TransientErrorTracker
 from core.persist import StateStore
 from core.sdnotify import SystemdNotifier
-from core.policy import Candidate, DeterrencePolicy, FrameAssessment, TargetConfirmer, assess_result
+from core.policy import (
+    Candidate,
+    DeterrencePolicy,
+    FrameAssessment,
+    TargetConfirmer,
+    assess_result,
+    human_safe_outputs,
+)
 from core.telemetry import TelemetryOutbox, build_status
 from hardware.factory import Hardware
 from hardware.interfaces import DEFAULT_CLOCK, Clock, HardwareError, HealthStatus, MotionEvent
@@ -151,11 +158,21 @@ class Controller:
         self._target_track_id: int | None = None
         self._aim_reported: tuple[bool, bool] = (False, False)  # (aimed, out_of_reach)
         self._next_status = 0.0
-        # Human lock (Y1): no automatic platform motion while a human is or was
-        # recently visible; released only by fresh human-free frames.
-        self._human_lock = False
+        # "Human present" mode (user decision 19 Dec 2026): a human alone never
+        # actuates; outputs need verified human-safety conditions; animal tracking
+        # has priority; following a human needs its own permission. Released only
+        # by fresh human-free checked frames after human_hold_s.
+        self._human_present = False
         self._human_seen_at: float | None = None
+        self._human_since: float | None = None
         self._human_clear_frames = 0
+        self._human_notified = False
+        self._human_max_conf = 0.0
+        self._human_tracking_allowed = (
+            cfg.human_safety.track
+            and hardware.motion_permitted
+            and (not cfg.actuators_live or cfg.permissions.human_tracking)
+        )
         self._home_pending = False
         # Health (Y6), PIR re-check / wake cap (O3), motion compensation (O7)
         self._next_health = 0.0
@@ -240,14 +257,19 @@ class Controller:
             tracks=len(self._tracker.tracks),
             live=self._cfg.actuators_live,
             motion_permitted=self._hw.motion_permitted,
-            human_lock=self._human_lock,
+            human_lock=self._human_present,
             outputs_permitted=self._policy.outputs_permitted(),
             health=self._health,
         )
 
     @property
-    def human_lock(self) -> bool:
-        return self._human_lock
+    def human_present(self) -> bool:
+        """Human safety mode: a human is or was just visible (no personal data)."""
+        return self._human_present
+
+    @property
+    def human_tracking_allowed(self) -> bool:
+        return self._human_tracking_allowed
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -518,7 +540,7 @@ class Controller:
         if not self._aimer.aimed:
             self._deny("not aimed at the target yet")
             return
-        decision = self._policy.decide(self._target)
+        decision = self._policy.decide(self._target, fresh.humans, self._human_present)
         if not decision.allowed:
             self._deny(decision.reason)
             return
@@ -549,6 +571,8 @@ class Controller:
             track = self._follow(now, result, assessment)  # keeps tracking during deterrence
             if assessment.blocked:
                 self._end_deterrence(f"blocked: {assessment.block_reason}")
+                return
+            if self._enforce_human_safety(assessment):
                 return
             self._update_target(track, now)
         if now - self._target_seen_at > self._cfg.controller.target_lost_s:
@@ -593,6 +617,28 @@ class Controller:
             status=self.status(),
         )
         self._transition(State.DETERRENCE, f"deterring {label}")
+
+    def _enforce_human_safety(self, assessment: FrameAssessment) -> bool:
+        """With a human present, switch off every output not verified safe.
+
+        Returns True if the deterrence ended because no output may keep running.
+        """
+        if not self._human_present:
+            return False
+        safe = human_safe_outputs(assessment.humans, True, self._cfg.human_safety, self._cfg.aiming)
+        reasons = []
+        for name in self._session.active_outputs():
+            ok, why = safe[name]
+            if ok:
+                continue
+            self._session.stop_output(name, why)
+            reasons.append(why)
+            self._rec.record("deterrence_output_stopped", label=self._session.label,
+                             output=name, reason=f"human present: {why}")
+        if not reasons or self._session.active_outputs():
+            return False  # nothing cut now (outputs ending on plan are handled by finished())
+        self._end_deterrence("human present: " + "; ".join(reasons))
+        return True
 
     def _end_deterrence(self, reason: str) -> None:
         failed = self._session.stop(reason)
@@ -676,27 +722,37 @@ class Controller:
             self._poses.record(now, pan, tilt)
 
     def _motion_allowed(self) -> bool:
-        """Automatic platform motion: permitted on this hardware and no human lock."""
-        return self._hw.motion_permitted and not self._human_lock
+        """Automatic platform motion permitted on this hardware (aiming at an animal)."""
+        return self._hw.motion_permitted
 
     def _maybe_home(self) -> None:
-        if self._home_pending and self._motion_allowed() and self._hw.pan_tilt.fault_reason is None:
+        # No automatic homing while a human is present (deferred until released).
+        if (self._home_pending and self._motion_allowed() and not self._human_present
+                and self._hw.pan_tilt.fault_reason is None):
             self._home_pending = False
             self._aimer.home()
 
-    def _update_human_lock(self, now: float, result: VisionResult, assessment: FrameAssessment) -> None:
-        block = assessment.block_reason or ""
-        if block.startswith("human:"):
-            if not self._human_lock:
-                self._rec.record("human_lock_engaged", state=self._state.value)
-            self._human_lock = True
+    def _update_human_presence(self, now: float, result: VisionResult, assessment: FrameAssessment) -> None:
+        if assessment.humans:
+            if not self._human_present:
+                self._human_present = True
+                self._human_since = now
+                self._human_notified = False
+                self._human_max_conf = 0.0
+                self._rec.record("human_safety_engaged", state=self._state.value)
             self._human_seen_at = now
             self._human_clear_frames = 0
-            if self._hw.motion_permitted and self._hw.pan_tilt.fault_reason is None:
-                self._aimer.hold()  # stop where we are
-            self._search.stop()
+            self._search.stop()  # no search sweeps while a human is around
+            best = assessment.humans[0].confidence
+            self._human_max_conf = max(self._human_max_conf, best)
+            hs = self._cfg.human_safety
+            if hs.notify and not self._human_notified and best >= hs.notify_min_confidence:
+                self._human_notified = True
+                # No position, no image reference, no count: owner notification only.
+                self._rec.record("human_detected", state=self._state.value,
+                                 confidence=round(best, 3), during_deterrence=self._session.running)
             return
-        if not self._human_lock:
+        if not self._human_present:
             return
         if self._require_human_check and not result.human_checked:
             return  # an unchecked frame proves nothing
@@ -704,8 +760,12 @@ class Controller:
         a = self._cfg.aiming
         if (self._human_clear_frames >= a.human_clear_frames
                 and self._human_seen_at is not None and now - self._human_seen_at >= a.human_hold_s):
-            self._human_lock = False
-            self._rec.record("human_lock_released", clear_frames=self._human_clear_frames)
+            self._human_present = False
+            self._rec.record("human_safety_released", clear_frames=self._human_clear_frames)
+            if self._human_notified:
+                since = self._human_since if self._human_since is not None else now
+                self._rec.record("human_cleared", duration_s=round(now - since, 1),
+                                 max_confidence=round(self._human_max_conf, 3))
 
     def _stationary_since(self, pose_at_capture: tuple[float, float]) -> bool:
         """True if the platform has not moved since the frame was captured (incl. servo lag)."""
@@ -727,27 +787,19 @@ class Controller:
         return (-a.pan_sign * (pose[0] - previous[0]) / a.hfov_deg,
                 a.tilt_sign * (pose[1] - previous[1]) / a.vfov_deg)
 
+    HUMAN_AIM_KEY = -1  # aim "track id" used while following a human
+
     def _follow(self, now: float, result: VisionResult, assessment: FrameAssessment) -> Track | None:
-        """Update tracks and aim at the selected one (closed loop)."""
+        """Update tracks and aim at the selected animal (closed loop); animals first."""
         track = self._tracker.update(assessment.candidates, now, self._frame_shift(result))
-        self._update_human_lock(now, result, assessment)
-        if self._human_lock:
-            return track  # never move the platform while a human is or was just visible
+        self._update_human_presence(now, result, assessment)
         if track is None or not track.matched:
+            if self._human_present:
+                self._follow_human(now, result, assessment)
             return track
-        if track.track_id != self._aim_track_id:
-            self._aimer.reset()
-            self._aim_reported = (False, False)
-            self._aim_track_id = track.track_id
-        if now - result.captured_at > self._cfg.aiming.max_pose_lag_s:
-            return track  # too old to compensate for platform motion
-        # Y3: the real servo lags the command; use the pose it had at capture time.
-        pose = self._poses.at(result.captured_at - self._cfg.aiming.servo_lag_s)
-        if pose is None:
+        aim = self._aim_at(track.center, result, now, track.track_id)
+        if aim is None:
             return track
-        self._search.stop()
-        aim = self._aimer.update(track.center, result.captured_at, pose, now,
-                                 move=self._motion_allowed(), stationary=self._stationary_since(pose))
         reported = (aim.aimed, aim.out_of_reach)
         if reported != self._aim_reported:
             if aim.aimed and not self._aim_reported[0]:
@@ -758,6 +810,36 @@ class Controller:
                                  target_deg=[round(a, 1) for a in aim.target_abs_deg])
             self._aim_reported = reported
         return track
+
+    def _follow_human(self, now: float, result: VisionResult, assessment: FrameAssessment) -> None:
+        """No animal in this frame but a human is present.
+
+        Following the human needs its own permission and never happens while an
+        animal target is confirmed or outputs are on (animal priority; the platform
+        must not swing the projector towards a person). Otherwise: hold position.
+        """
+        follow = (self._human_tracking_allowed and assessment.humans
+                  and self._target is None and not self._session.running)
+        if follow:
+            b = assessment.humans[0].bbox
+            self._aim_at(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), result, now, self.HUMAN_AIM_KEY)
+        elif self._hw.motion_permitted and self._hw.pan_tilt.fault_reason is None:
+            self._aimer.hold()  # stop where we are
+
+    def _aim_at(self, center: tuple[float, float], result: VisionResult, now: float, key: int):  # type: ignore[no-untyped-def]
+        if key != self._aim_track_id:
+            self._aimer.reset()
+            self._aim_reported = (False, False)
+            self._aim_track_id = key
+        if now - result.captured_at > self._cfg.aiming.max_pose_lag_s:
+            return None  # too old to compensate for platform motion
+        # Y3: the real servo lags the command; use the pose it had at capture time.
+        pose = self._poses.at(result.captured_at - self._cfg.aiming.servo_lag_s)
+        if pose is None:
+            return None
+        self._search.stop()
+        return self._aimer.update(center, result.captured_at, pose, now,
+                                  move=self._motion_allowed(), stationary=self._stationary_since(pose))
 
     def _update_target(self, track: Track | None, now: float) -> bool:
         """Follow the selected track; returns True if the target is visible in this frame."""
@@ -775,15 +857,19 @@ class Controller:
         aim = self._aimer.last
         if aim is None or not self._cfg.search.enabled:
             return
+        if self._human_present:
+            self._rec.record("search_finished", found=False, reason="human present")
+            return
         self._search.start(aim.target_abs_deg, self._aimer.target_velocity(), now)
         self._rec.record("search_started", origin_deg=[round(a, 1) for a in aim.target_abs_deg])
 
     def _step_search(self, now: float, track: Track | None) -> None:
         if not self._search.active or (track is not None and track.matched):
             return
-        if not self._motion_allowed():
+        if not self._motion_allowed() or self._human_present:
             self._search.stop()
-            self._rec.record("search_finished", found=False, reason="motion not allowed")
+            reason = "human present" if self._human_present else "motion not allowed"
+            self._rec.record("search_finished", found=False, reason=reason)
             return
         target = self._search.target(now)
         if target is None:

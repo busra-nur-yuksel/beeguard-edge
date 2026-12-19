@@ -3,7 +3,12 @@ permission policy. Pure logic: no hardware, no threads, no I/O.
 
 Rules (all must hold before any deterrence):
 
-* A human at ``human_min_confidence`` or above blocks deterrence.
+* A human (``human_min_confidence`` or above) never triggers anything by
+  itself and does not block the assessment; it puts the system in "human
+  present" mode instead. With a human in view an output may only run if its
+  human-safety conditions were verified (``[human_safety]``, Stage 6); the
+  projector additionally needs every human to be outside the beam clearance.
+  Outputs whose safety cannot be verified stay / are switched off.
 * An unmapped (unknown) label, or a species with ``allowed = false``, at
   ``unknown_block_confidence`` or above blocks deterrence.
 * A target species must reach its own ``min_confidence``; weaker
@@ -23,7 +28,9 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from config import BeeGuardConfig, SpeciesPolicy, VisionConfig
+import math
+
+from config import AimingConfig, BeeGuardConfig, HumanSafetyConfig, SpeciesPolicy, VisionConfig
 from core.persist import MemoryStateStore, StateStore
 from hardware.interfaces import DEFAULT_CLOCK, Clock
 from vision.types import Detection, VisionResult
@@ -38,11 +45,25 @@ class Candidate:
 
 
 @dataclass(frozen=True)
+class HumanSighting:
+    """A human detection: used for safety decisions on the device only (never sent)."""
+
+    confidence: float
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
 class FrameAssessment:
     block_reason: str | None
-    """e.g. 'human:person', 'unknown:cat', 'protected:hedgehog'; None = not blocked."""
+    """e.g. 'unknown:cat', 'protected:hedgehog'; None = not blocked. Humans do not block."""
     candidates: tuple[Candidate, ...]
     """Qualifying target detections, best first (priority, then confidence)."""
+    humans: tuple[HumanSighting, ...] = ()
+    """Humans at or above vision.human_min_confidence, most confident first."""
+
+    @property
+    def human_present(self) -> bool:
+        return bool(self.humans)
 
     @property
     def blocked(self) -> bool:
@@ -60,28 +81,58 @@ def assess_result(
     result: VisionResult, vision: VisionConfig, species: dict[str, SpeciesPolicy]
 ) -> FrameAssessment:
     """Classify the detections of one (ok) result."""
-    humans = set(vision.human_labels)
+    human_labels = set(vision.human_labels)
     block: str | None = None
     candidates: list[Candidate] = []
+    humans: list[HumanSighting] = []
     for d in result.detections:
-        reason = _block_reason(d, humans, vision, species)
+        if d.label in human_labels:
+            if d.confidence >= vision.human_min_confidence:
+                humans.append(HumanSighting(d.confidence, d.bbox))
+            continue
+        reason = _block_reason(d, vision, species)
         if reason is not None:
-            # Human always wins as the reported reason.
-            if block is None or reason.startswith("human:"):
-                block = reason
+            block = block or reason
             continue
         policy = species.get(d.label)
         if policy is not None and policy.allowed and d.confidence >= policy.min_confidence:
             candidates.append(Candidate(d.label, d.confidence, d.bbox, policy))
     candidates.sort(key=lambda c: (c.policy.priority, c.confidence), reverse=True)
-    return FrameAssessment(block, tuple(candidates))
+    humans.sort(key=lambda h: h.confidence, reverse=True)
+    return FrameAssessment(block, tuple(candidates), tuple(humans))
 
 
-def _block_reason(
-    d: Detection, humans: set[str], vision: VisionConfig, species: dict[str, SpeciesPolicy]
-) -> str | None:
-    if d.label in humans:
-        return f"human:{d.label}" if d.confidence >= vision.human_min_confidence else None
+def beam_distance(aim_x: float, aim_y: float, bbox: tuple[float, float, float, float]) -> float:
+    """Image distance (fraction of the frame) from the boresight to the nearest bbox point."""
+    dx = max(bbox[0] - aim_x, 0.0, aim_x - bbox[2])
+    dy = max(bbox[1] - aim_y, 0.0, aim_y - bbox[3])
+    return math.hypot(dx, dy)
+
+
+def human_safe_outputs(
+    humans: tuple[HumanSighting, ...],
+    human_present: bool,
+    safety: HumanSafetyConfig,
+    aiming: AimingConfig,
+) -> dict[str, tuple[bool, str]]:
+    """Per output: may it run with the current human situation? (ok, reason if not)."""
+    if not human_present:
+        return {"light": (True, ""), "siren": (True, "")}
+    if not safety.siren_with_human_validated:
+        siren = (False, "siren not verified safe with a human present (Stage 6)")
+    else:
+        siren = (True, "")
+    if not safety.light_with_human_validated:
+        light = (False, "projector not verified safe with a human present (Stage 6)")
+    elif any(beam_distance(aiming.aim_x, aiming.aim_y, h.bbox) < safety.light_beam_clearance
+             for h in humans):
+        light = (False, "human too close to the projector beam")
+    else:
+        light = (True, "")
+    return {"light": light, "siren": siren}
+
+
+def _block_reason(d: Detection, vision: VisionConfig, species: dict[str, SpeciesPolicy]) -> str | None:
     policy = species.get(d.label)
     if policy is None:
         return f"unknown:{d.label}" if d.confidence >= vision.unknown_block_confidence else None
@@ -211,7 +262,12 @@ class DeterrencePolicy:
         previous = sum(1 for t in self._previous if now_wall - t <= HOUR_S)
         return len(self._activations) + previous
 
-    def decide(self, target: Candidate) -> Decision:
+    def decide(
+        self,
+        target: Candidate,
+        humans: tuple[HumanSighting, ...] = (),
+        human_present: bool = False,
+    ) -> Decision:
         cfg = self._cfg.deterrence
         if not cfg.enabled:
             return Decision(False, "deterrence disabled in config")
@@ -231,7 +287,18 @@ class DeterrencePolicy:
         if light_s <= 0 and siren_s <= 0:
             missing = [n for n, ok in permitted.items() if not ok]
             return Decision(False, "no output permitted on real hardware: " + ", ".join(missing))
-        return Decision(True, "ok", light_s=light_s, siren_s=siren_s)
+        safe = human_safe_outputs(humans, human_present or bool(humans),
+                                  self._cfg.human_safety, self._cfg.aiming)
+        unsafe = [why for name, (ok, why) in safe.items()
+                  if not ok and (light_s if name == "light" else siren_s) > 0]
+        if not safe["light"][0]:
+            light_s = 0.0
+        if not safe["siren"][0]:
+            siren_s = 0.0
+        if light_s <= 0 and siren_s <= 0:
+            return Decision(False, "human present: " + "; ".join(unsafe))
+        return Decision(True, "ok" if not unsafe else "ok (human present: " + "; ".join(unsafe) + ")",
+                        light_s=light_s, siren_s=siren_s)
 
     # ---- bookkeeping ---------------------------------------------------------------
 

@@ -170,7 +170,9 @@ def test_loss_during_deterrence_goes_to_cooldown_and_homes(clock) -> None:  # ty
 # ---- safety violations ----------------------------------------------------------------------------
 
 
-def test_human_freezes_platform_and_stops_deterrence(clock) -> None:  # type: ignore[no-untyped-def]
+def test_human_stops_deterrence_while_safety_is_unverified(clock) -> None:  # type: ignore[no-untyped-def]
+    # Updated 19 Dec 2026 (user decision): a human no longer blocks the frame;
+    # each output is switched off unless verified safe with a human (default: none).
     boar = Body(BOAR, az=0.0, el=0.0, v_az=3.0)
     h, sim = start(clock, boar)
     sim.run(1.0)
@@ -178,15 +180,19 @@ def test_human_freezes_platform_and_stops_deterrence(clock) -> None:  # type: ig
     sim.add(Body(HUMAN, az=-5.0, el=0.0, confidence=0.5))
     sim.step()
     assert h.outputs_off() and h.ctrl.state is State.COOLDOWN
-    assert h.rec.of_type("deterrence_stopped")[-1].data["reason"].startswith("blocked: human")
+    assert h.rec.of_type("deterrence_stopped")[-1].data["reason"].startswith("human present:")
+    assert {e.data["output"] for e in h.rec.of_type("deterrence_output_stopped")} == {"light", "siren"}
 
 
-def test_human_visible_while_detecting_never_moves_platform(clock) -> None:  # type: ignore[no-untyped-def]
+def test_animal_has_priority_over_a_visible_human(clock) -> None:  # type: ignore[no-untyped-def]
+    # Updated 19 Dec 2026 (user decision): the animal is tracked even with a human in
+    # view (previously the platform froze). Outputs stay off: not verified safe.
     h, sim = start(clock, Body(BOAR, az=10.0, el=0.0))
     sim.add(Body(HUMAN, az=-10.0, el=0.0, confidence=0.6))
     sim.run(3.0)
-    assert abs(h.hw.pan_tilt.pan.current_logical) < 1e-6
+    assert h.hw.pan_tilt.pan.current_logical > 5.0  # towards the boar, never towards the human
     assert not h.relay_low_ever()
+    assert any(e.data["reason"].startswith("human present:") for e in h.rec.of_type("deterrence_denied"))
 
 
 def test_missing_human_check_blocks_and_stops(clock) -> None:  # type: ignore[no-untyped-def]

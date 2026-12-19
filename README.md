@@ -2,7 +2,14 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 4 tamamlandı ve teknik denetimdeki yazılımsal bulgular düzeltildi (19 Aralık 2026). Aşama 5 (fiziksel testler) kullanıcı onayı bekliyor.**
+> **Durum: Aşama 4 ve teknik denetim/hata düzeltme aşaması tamamlandı ve onaylandı (19 Aralık 2026).**
+>
+> **Geliştirme planı (19 Aralık 2026'da güncellendi):**
+>
+> - Aşama 5: mobil uygulama entegrasyonu, simülasyonda (onaylandı; devam ediyor). Alt aşamalar: 5A veri sözleşmesi, 5B bulut köprüsü, 5C backend ve mobil entegrasyonu, 5D gelişmiş cihaz izleme. Mevcut mobil platform (`E:eeguard`) korunur, sıfırdan yazılmaz.
+> - Aşama 6: fiziksel testler ve kalibrasyon.
+> - Aşama 7: uçtan uca sistem testleri.
+>
 >
 > - Yazılım yalnızca Windows üzerinde mock backend'ler, kapalı çevrim simülasyonu ve gerçek model çıkarımıyla test edildi.
 > - Raspberry Pi üzerinde henüz çalıştırılmadı.
@@ -122,7 +129,7 @@ FAULT ──manuel reset──> IDLE        (her durumdan FAULT ve SHUTDOWN'a ge
 1. PIR olayı (yalnızca kamerayı uyandırır).
 2. Kamera güvenilir olmalı: `result_stale_s` süresinden eski olmayan, başarılı bir sonuç gerekir.
 3. Hedef tür `min_confidence` eşiğini geçmeli ve en az `confirm_frames` (≥ 2) kare boyunca doğrulanmalı.
-4. Karede insan (`human_min_confidence` eşiğinden itibaren), bilinmeyen sınıf veya korunan tür (`allowed = false`) olmamalı.
+4. Karede bilinmeyen sınıf veya korunan tür (`allowed = false`) olmamalı. İnsan varsa (`human_min_confidence` eşiğinden itibaren) yalnızca insan güvenliği doğrulanmış çıkışlar kullanılabilir (aşağıda **İnsan güvenliği**).
 5. `deterrence.enabled = true` olmalı ve saatlik aktivasyon sınırına ulaşılmamış olmalı.
 6. Gerçek çıkışlarda ek olarak:
    - bütün donanım ve politika parametreleri doğrulanmış olmalı,
@@ -131,7 +138,25 @@ FAULT ──manuel reset──> IDLE        (her durumdan FAULT ve SHUTDOWN'a ge
 
    Bu koşullar sağlanmadıkça gerçek donanımda caydırma reddedilir.
 
-Caydırma sırasında insan, bilinmeyen sınıf veya korunan tür görülürse, hedef kaybolursa, kamera güvenilmez hâle gelirse ya da süre dolarsa çıkışlar hemen kapanır ve sistem COOLDOWN durumuna geçer. COOLDOWN süresince gelen PIR olayları yok sayılır ve sayıları kaydedilir.
+Caydırma sırasında bilinmeyen sınıf veya korunan tür görülürse, hedef kaybolursa, kamera güvenilmez hâle gelirse ya da süre dolarsa çıkışlar hemen kapanır ve sistem COOLDOWN durumuna geçer. COOLDOWN süresince gelen PIR olayları yok sayılır ve sayıları kaydedilir.
+
+**İnsan güvenliği (nihai karar, 19 Aralık 2026)**
+
+| Durum | Davranış |
+|---|---|
+| Yalnızca insan | Siren ve projektör hiçbir zaman çalışmaz. `human_detected` olayı kaydedilir (bildirim; konum, görüntü ve sayı yok). İzin varsa kamera insanı takip eder. |
+| İnsan ve hayvan birlikte | Hayvan takibi öncelikli. Caydırma yalnızca insan varken güvenliği doğrulanmış çıkışlarla başlar. |
+| Caydırma sürerken insan | Doğrulanmamış çıkış hemen kapanır (`deterrence_output_stopped`) ve o oturumda yeniden açılmaz. Doğrulanmış çıkış devam eder. Hiç çıkış kalmazsa sistem COOLDOWN'a geçer. |
+| İnsan kontrolünden geçmemiş kare | Güvenlik doğrulanamaz; caydırma başlamaz veya kapanır. |
+
+- **Ayarlar (`[human_safety]`):**
+  - `notify`: insan bildirimi (eşik `notify_min_confidence`).
+  - `track`: insan takibi; gerçek donanımda ayrıca `permissions.human_tracking` ve `permissions.servo_motion` gerekir.
+  - `share_images`: görüntü aktarımı, varsayılan kapalı.
+  - `siren_with_human_validated`: güvenli ses şiddeti ve maruz kalma mesafesi, Aşama 6'da doğrulanacak.
+  - `light_with_human_validated` ve `light_beam_clearance`: projektörün insan üzerindeki etkisi, Aşama 6'da doğrulanacak.
+- Doğrulama bayrakları varsayılan olarak `false`. Bu yüzden şu an insan görüldüğünde iki çıkış da kapanır.
+- İnsan güvenlik modu, son insan görülmesinden `aiming.human_hold_s` sonra ve `human_clear_frames` temiz kareden sonra biter. Bu süre boyunca yeniden arama ve merkeze dönüş yapılmaz.
 
 **Hata yönetimi**
 
@@ -230,16 +255,16 @@ Mekanik sınırlar korunur: servolar 360° dönemez ve mevcut sınır ±15°'dir
 
 - Hedefe nişan alınmış olmalı ve hedef ulaşılabilir olmalı.
 - Caydırma sırasında takip devam eder. `max_off_target_s` (1 sn) boyunca nişan kaybedilirse çıkışlar kapanır.
-- **İnsan kilidi:** Bir insan algılandığında, durum geçişleri dahil hiçbir otomatik hareket (nişan alma, arama, merkeze dönüş) yapılmaz. Kilit ancak iki koşul birlikte sağlandığında açılır: son insan görülmesinin üzerinden `human_hold_s` süresi geçmiş olmalı ve art arda `human_clear_frames` kadar insansız kare görülmüş olmalı. İnsan modeli etkinse bu kareler ayrıca insan kontrolünden geçmiş olmalıdır. Merkeze dönüş o zamana kadar ertelenir.
+- **İnsan güvenlik modu** (19 Aralık 2026'da "insan kilidi"nin yerine geldi): Hayvan takibi insan varken de sürer. İnsan, izinle ve yalnızca onaylı hayvan hedefi yokken takip edilir. Yeniden arama ve merkeze dönüş, mod bitene kadar yapılmaz. Mod ancak iki koşul birlikte sağlandığında biter: `human_hold_s` süresi geçmiş olmalı ve art arda `human_clear_frames` kadar insansız ve insan kontrolünden geçmiş kare görülmüş olmalı.
 
 **Hedef kaybı:**
 
 - **TRACKING sırasında** kaybolursa sınırlı yeniden arama yapılır (`[search]`): önce `hold_s` süresince bekler, sonra hedefin son tahmini hareket yönünde en fazla `speed_dps` hızla ve son konumdan en fazla `max_offset_deg` uzağa kadar arar; `timeout_s` sonunda durur. Arama sırasında çıkışlar her zaman kapalıdır.
 - **Caydırma sırasında** kaybolursa çıkışlar kapanır ve sistem COOLDOWN'a geçer. Hayvan kovalanmaz.
-- IDLE ve COOLDOWN durumlarında platform hız sınırlı olarak merkeze döner (`home_on_idle`), ama yalnızca hareket izni varsa ve insan kilidi yoksa.
+- IDLE ve COOLDOWN durumlarında platform hız sınırlı olarak merkeze döner (`home_on_idle`), ama yalnızca hareket izni varsa ve insan güvenlik modu yoksa.
 - **"Nişan alındı" sayılması için** gereken kareler, platform dururken çekilmiş olmalıdır. Bu kontrol, karenin yakalandığı andaki pozisyonu `aiming.servo_lag_s` kadar geriden okur. Böylece gecikmeli servo hâlâ dönerken çekilmiş bir kare nişanı kanıtlamış sayılmaz (denetim Y3).
 
-**Kalibrasyon (Aşama 5'te, gözetim altında yapılacak):**
+**Kalibrasyon (Aşama 6'da, gözetim altında yapılacak):**
 
 1. Servo eksen yönleri: `servo.*.inverted`.
 2. Görüntü → eksen işaretleri: `aiming.pan_sign`, `aiming.tilt_sign`.
@@ -253,7 +278,7 @@ Kalibrasyon hataları test edildi:
 - Yanlış eksen işaretinde sistem asla nişan alamaz, dolayısıyla caydırma da olmaz.
 - FOV değeri %20 yanlış olsa bile sistem yine yakınsar, yalnızca daha yavaş.
 
-**Yapılandırılmış olaylar (ileride mobil uygulama için):**
+**Yapılandırılmış olaylar (mobil uygulama entegrasyonu Aşama 5'te):**
 
 Takip sırasında saniyede bir (`events.telemetry_interval_s`) bir `status` olayı yazılır. Aynı bilgi `target_confirmed`, `deterrence_started` ve `target_lost` olaylarında da yer alır.
 

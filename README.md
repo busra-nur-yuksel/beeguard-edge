@@ -2,11 +2,17 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 5 (mobil uygulama entegrasyonu, simülasyonda) tamamlandı; 19 Aralık 2026. Onay bekliyor.**
+> **Durum: Aşama 5E (fotoğraf ve video entegrasyonu, simülasyonda) tamamlandı; 20 Aralık 2026. Onay bekliyor.**
 >
-> **Geliştirme planı (19 Aralık 2026'da güncellendi):**
+> **Geliştirme planı:**
 >
-> - Aşama 5: mobil uygulama entegrasyonu, simülasyonda (tamamlandı). Alt aşamalar: 5A veri sözleşmesi, 5B bulut köprüsü, 5C backend ve mobil entegrasyonu, 5D gelişmiş cihaz izleme. Mevcut mobil platform (`E:\beeguard`) korundu, sıfırdan yazılmadı. Entegrasyon yalnızca mock donanım ve yerel Docker backend'iyle test edildi; fiziksel telefonda push ve QR testi yapılmadı.
+> - Aşama 5A: veri sözleşmesi (tamamlandı).
+> - Aşama 5B: bulut köprüsü (tamamlandı).
+> - Aşama 5C: backend ve mobil entegrasyon (tamamlandı).
+> - Aşama 5D: gelişmiş cihaz izleme (tamamlandı).
+> - Aşama 5E: fotoğraf ve video entegrasyonu (tamamlandı, simülasyonda). Ayrıntı: [docs/integration/media.md](docs/integration/media.md).
+>
+> Mevcut mobil platform (`E:\beeguard`) korundu, sıfırdan yazılmadı. Entegrasyon yalnızca mock donanım, sentetik kareler ve yerel Docker backend'iyle test edildi. Fiziksel telefonda (push, QR, video oynatma), fiziksel kamerada ve Pi'de test yapılmadı.
 > - Aşama 6: fiziksel testler ve kalibrasyon.
 > - Aşama 7: uçtan uca sistem testleri.
 >
@@ -57,7 +63,10 @@ bridge/                 Bulut köprüsü (AYRI SÜREÇ, Aşama 5): olay kaydı +
   source.py             JSONL okuyucu (döndürme, saklama, yarım satır) ve durum dosyası tazeliği
   heartbeat.py          Heartbeat ve genişletilmiş cihaz durumu (5D)
   client.py, runner.py  httpx istemcisi ve köprü döngüsü
+  media_uploader.py     Medya hattı: olaydan sonra, ayrı thread, SHA-256 kontrolü, yükleme sonrası temizlik (5E)
 bridge_main.py          Köprü giriş noktası
+media/                  Olay fotoğrafı ve videosu (5E): halka tampon, medya thread'i, ffmpeg kodlayıcı, yerel depolama, MP4 kontrolü
+tools/media_benchmark.py  Medya maliyeti ölçümü (Pi'de Aşama 6'da tekrar)
 tools/
   benchmark.py          Performans ölçümü (Pi 4 için): gecikme, FPS, CPU, RAM, sıcaklık
   evaluate.py           YOLO formatlı klasörde çevrimdışı algılama kontrolü
@@ -377,11 +386,19 @@ Olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched
 - **Bağlantı kopması.** Yerel koruma etkilenmez. Olaylar kalıcı ve boyutu sınırlı SQLite kuyruğunda bekler, üstel geri çekilmeyle yeniden denenir ve orijinal zamanlarıyla gönderilir. Backend `externalEventId` (bölüm kimliği) ile idempotent olduğundan tekrar gönderim çift kayıt üretmez.
 - **Sağlık bildirimi.** Durum dosyası yoksa, bayatsa veya başka bir boot'tan kalmışsa köprü heartbeat'te hiçbir zaman "sağlıklı" bildirmez (`detectionStatus = "error"`).
 - **Zaman.** Pi'de RTC yok. NTP senkronu olmadan aynı boot'taki olaylar bekletilir; başka bir boot'tan gelen senkronsuz olaylar gönderilmez ve sayılır. Ayrıntı: [docs/integration/contract.md](docs/integration/contract.md).
-- **Gönderilmeyenler.** PIR hareketi tek başına tehdit olarak gönderilmez. İnsan için yalnızca sahibine bildirim gider; konum, görüntü ve sayı gönderilmez. Gerçek görüntü yükleme kapalıdır (`bridge.upload_snapshots = false`).
+- **Gönderilmeyenler.** PIR hareketi tek başına tehdit olarak gönderilmez. İnsan için yalnızca sahibine bildirim gider; konum ve sayı gönderilmez. Görüntü aktarımı ayrı izinlere bağlıdır ve varsayılan olarak kapalıdır (aşağıda Aşama 5E).
 - **Gizli bilgi.** Cihaz anahtarı `state/bridge_credentials.json` dosyasında (`chmod 600`) tutulur. Bu dosya git'e, loglara ve telemetriye girmez; bunu da bir test doğrular.
 - **İnsan bildirimi.** İnsan algılandığında yalnızca cihaz sahibine bildirim gider (`POST /device-api/human-detections`). Kolektif uyarı yoktur; insan hiçbir zaman tehdit olarak kaydedilmez.
 - **Gelişmiş cihaz izleme (5D).** Heartbeat, `systemStatus` (`beeguard.device-status/1`) alanını taşır. Backend yalnızca beyaz listedeki alanları saklar; mobil cihaz detay ekranında "Sistem izleme" kartı olarak görünür. Servo açıları komut değeridir, ölçülmüş konum değildir.
 - **Çalıştırma (simülasyon):** [docs/integration/simulation.md](docs/integration/simulation.md).
+
+## Fotoğraf ve video (Aşama 5E)
+
+- **Tetikleme.** Doğrulanmış hayvan bölümü veya insan olayı başına bir fotoğraf ve kısa bir video üretilir; PIR tek başına medya üretmez. Fotoğraf, pencere içindeki en net uygun karedir. Video olay öncesi 5 sn, son etkinlikten sonra 15 sn ve en fazla 30 sn sürer (640×480, 10 FPS, MP4/H.264). Bu değerler başlangıç değerleridir; Aşama 6'da ölçülecek.
+- **Kamera.** Kamerayı yalnızca vision worker açar. Medya kareleri ondan bloklamadan alır; kodlama ayrı bir thread'de ve düşük öncelikli bir ffmpeg sürecinde yapılır. Medya hatası güvenlik mantığını hiçbir zaman etkilemez.
+- **Aktarım.** Köprünün ayrı medya hattı, olay backend'e ulaştıktan sonra dosyayı SHA-256 kontrolüyle yükler ve yerel kopyayı siler. Bağlantı yokken dosyalar yerelde, en fazla 500 MB olacak şekilde bekler.
+- **Gizlilik.** İnsan görüntüsü toplama (`media.capture_human`) ve aktarma (`human_safety.share_images`) ayrı ayarlardır ve ikisi de varsayılan olarak kapalıdır. Toplama kapalıyken içinde insan görünen hayvan videosu saklanmaz. Medya yalnızca arılık sahibine, kısa ömürlü bir adresle gösterilir. Saha kullanımından önce KVKK değerlendirmesi gerekir.
+- **Ayrıntılar:** [docs/integration/media.md](docs/integration/media.md).
 
 ## Fiziksel testler (opt-in)
 

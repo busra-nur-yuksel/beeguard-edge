@@ -294,6 +294,10 @@ Olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched
 - **PIR:**
   - Tekrarlanan PIR olayları uyanık kalma süresini en fazla `controller.max_detecting_s`'e kadar uzatabilir.
   - Cooldown bittiğinde PIR hâlâ HIGH ise sistem bir kez daha bakar (`recheck_after_cooldown`).
+- **Kontrol döngüsü zamanlaması:** Röle heartbeat'i her tick'te gönderilir, bu yüzden döngü durmamalıdır.
+  - Tam (2. kuşak) çöp toplama bütün canlı nesneleri tarar ve bu sırada bütün thread'leri durdurur. İki YOLO modeli yüklüyken süreçte yaklaşık 390 bin nesne var; tam tarama Windows masaüstünde yaklaşık 0.1 sn sürdü, daha büyük bir heap ile döngü aralığı 0.48 sn'ye çıktı.
+  - Bu nedenle `Controller.run` başlangıçtan sonra (modeller yüklenip ısındıktan sonra) `gc.collect()` ve `gc.freeze()` çağırır (`controller.gc_freeze = true`). Başlangıç nesneleri bu sayede taramaya girmez; sonradan oluşan çöp normal biçimde toplanır.
+  - `controller.loop_stall_warn_s` değerini aşan tick aralıkları `loop_stall` olayı olarak kaydedilir (en fazla dakikada bir). `shutdown` olayı `max_loop_gap_s` ve `loop_stalls` değerlerini içerir. Pi'deki gerçek değerler bu alanlarla ölçülecek.
 - **Log sınırları:** Log dosyası `events.max_file_mb` boyutunu aşınca döndürülür. Toplam boyut `max_total_mb`, saklama süresi `retention_days` ile sınırlıdır.
 - **systemd ve donanım watchdog'u:** `deploy/README.md` dosyasına bakın (hazırlandı, uygulanmadı).
 - **Röle (tek sahip: `RelayBoard`)**
@@ -360,3 +364,4 @@ python -m coverage report
 - Servoların güç verildiği andaki ilk sıçraması.
 - `max_on_s` ve `min_off_s` değerleri, siren akımı, projektör kalkış akımı, sigorta değeri ve röle kontak kapasitesi.
 - HC-SR505'in warm-up süresi ve tutma süresi.
+- Pi 4'te gerçek modellerle döngü aralığı (`max_loop_gap_s`, `loop_stall`). Ölçüm `gc_freeze` açık ve kapalı yapılacak, `vision.inference_threads = 3` ile.

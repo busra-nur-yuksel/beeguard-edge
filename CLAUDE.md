@@ -94,6 +94,10 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
   - Y5: Siren sistemde kalır. Gerçek donanımda projektör ve siren için ayrı izinler var (`[permissions] light`, `siren`); otomatik siren ayrıca `vision.human_detection_validated` ve `permissions.siren_environment_validated` gerektirir.
   - İnsan algılandığında durum geçişleri dahil hiçbir otomatik servo hareketi yok (insan kilidi). Gerçek servo hareketi `permissions.servo_motion` ile ayrıca açılır; izin yoksa servolara hiç komut gitmez.
   - Kamera zaman damgası sensör zamanından alınır (Picamera2 `SensorTimestamp`); doğrulanamayan zaman damgalı kare reddedilir.
+  - Kontrol döngüsü zamanlaması (19 Aralık 2026): yük altında görülen 0.42 sn'lik döngü aralığının iki nedeni bulundu.
+    - Büyük heap'te tam GC duraklaması. Düzeltme: `controller.gc_freeze` ile başlangıç heap'i `gc.freeze()` ile dondurulur.
+    - Testlerin kapatmadan bıraktığı 64 `relay-watchdog` thread'i. Düzeltme: `tests/conftest.py` içindeki fixture bu kartları kapatır.
+    - Döngü aralığı `loop_stall` olayı ve `shutdown.max_loop_gap_s` ile izlenir. Test eşiği gevşetilmedi, sıkılaştırıldı: en uzun aralık < heartbeat süresinin yarısı ve ≥ 20 tick/sn, `TIME_SCALE` ölçeklemesi yok. Pi'deki değerler henüz ölçülmedi.
   - Hatalı veya artık geçersiz davranışı doğrulayan eski testler gerekçeli olarak güncellendi (commit mesajında listelendi).
   - YOLO modeli yeniden eğitilmeyecek; açık algılama konuları `docs/detection_todo.md`.
 - Aşama 4 kararları (18 Aralık 2026):

@@ -27,5 +27,5 @@ Kullanıcı kararı (19 Aralık 2026): YOLO modeli **yeniden eğitilmeyecek**. A
 5. **Eşikler.** Türlerin `min_confidence`, `human_min_confidence` ve `unknown_block_confidence` değerleri saha görüntüleriyle ayarlanacak.
 6. **Kalite kapısı eşikleri.** Karanlık, aşırı parlak ve bulanık eşikleri, projektör açıkken çekilen görüntülerle (parlama, otomatik pozlama) ayarlanacak (denetim O6).
 7. **Etiket titremesi istatistiği.** Saha videolarında sansar ↔ porsuk geçiş sıklığı ölçülecek (`tracking.cross_label` bu durumu tolere ediyor).
-8. **Performans.** NCNN veya ONNX dışa aktarımı Pi'de ölçülecek. Ayrıca `inference_threads = 3` ile kontrol döngüsü zamanlaması kontrol edilecek (denetim sonrası testte yoğun yük altında döngü aralığı 0.42 sn'ye çıktı).
+8. **Performans.** NCNN veya ONNX dışa aktarımı Pi'de ölçülecek. Ayrıca `inference_threads = 3` ile kontrol döngüsü zamanlaması ölçülecek. Windows'ta görülen 0.42 sn'lik aralığın nedenleri (tam GC duraklaması ve testlerden kalan thread'ler) giderildi; Pi'de `max_loop_gap_s` ve `loop_stall` alanlarıyla `gc_freeze` açık ve kapalı ölçülecek.
 9. **İleride (yeniden eğitim kararı verilirse).** İnsan sınıfı eklenmiş 6 sınıflı tek model (ikinci model maliyetini kaldırır) ve NoIR ile gece görüntüleri.

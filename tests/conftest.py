@@ -26,6 +26,35 @@ class FakeClock:
         self.now += seconds
 
 
+@pytest.fixture(autouse=True)
+def close_leaked_relay_boards(monkeypatch):  # type: ignore[no-untyped-def]
+    """Close relay boards a test left open (outputs OFF, watchdog thread stopped).
+
+    Many unit tests build hardware without closing it. Each leaked board keeps a
+    'relay-watchdog' thread waking every 0.1 s; 64 of them had accumulated by the
+    timing tests and competed for the GIL, distorting loop measurements.
+    Production code closes the board in Controller.shutdown / Hardware.close.
+    """
+    from hardware.relay import RelayBoard
+
+    started: list[RelayBoard] = []
+    original = RelayBoard.start_watchdog
+
+    def tracking_start(self):  # type: ignore[no-untyped-def]
+        started.append(self)
+        original(self)
+
+    monkeypatch.setattr(RelayBoard, "start_watchdog", tracking_start)
+    yield
+    for board in started:
+        watchdog = board._watchdog  # noqa: SLF001
+        if watchdog is not None and watchdog.is_alive():
+            try:
+                board.close()
+            except Exception:  # a test may have broken the backend on purpose
+                board.stop_watchdog()
+
+
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()

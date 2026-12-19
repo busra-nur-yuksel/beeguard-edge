@@ -107,6 +107,12 @@ class ControllerConfig:
     max_detecting_s: float = 60.0  # absolute cap on one wake-up, even with repeated PIR events
     health_check_s: float = 5.0  # periodic hardware/software health check
     recheck_after_cooldown: bool = True  # PIR still HIGH when cooldown ends -> look again once
+    # Loop timing: a full (generation-2) garbage collection scans every live
+    # object and pauses ALL threads. With both YOLO models loaded (~390k objects)
+    # that took ~0.1 s on a desktop and up to ~0.48 s with a larger heap, i.e.
+    # close to the relay heartbeat. Freezing the startup heap removes it from scans.
+    gc_freeze: bool = True
+    loop_stall_warn_s: float = 0.5  # tick-to-tick gap that is logged as "loop_stall"
 
 
 @dataclass(frozen=True)
@@ -596,12 +602,14 @@ def _parse_controller(t: dict[str, Any]) -> ControllerConfig:
         max_detecting_s=_take(t, "max_detecting_s", float, w, d.max_detecting_s),
         health_check_s=_take(t, "health_check_s", float, w, d.health_check_s),
         recheck_after_cooldown=_take(t, "recheck_after_cooldown", bool, w, d.recheck_after_cooldown),
+        gc_freeze=_take(t, "gc_freeze", bool, w, d.gc_freeze),
+        loop_stall_warn_s=_take(t, "loop_stall_warn_s", float, w, d.loop_stall_warn_s),
     )
     _no_leftovers(t, w)
     if cfg.max_detecting_s < cfg.detecting_timeout_s:
         raise ConfigError("controller.max_detecting_s must be >= detecting_timeout_s")
     for name in ("loop_period_s", "detecting_timeout_s", "max_tracking_s", "target_lost_s",
-                 "transient_window_s", "health_check_s"):
+                 "transient_window_s", "health_check_s", "loop_stall_warn_s"):
         _positive(getattr(cfg, name), f"controller.{name}")
     _positive(cfg.cooldown_s, "controller.cooldown_s", allow_zero=True)
     if cfg.max_transient_errors < 1:
@@ -963,6 +971,8 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
         raise ConfigError("relay.heartbeat_timeout_s must be > 0 on real actuators / field profile")
     if cfg.aiming.human_hold_s < cfg.controller.target_lost_s:
         raise ConfigError("aiming.human_hold_s must be >= controller.target_lost_s")
+    if cfg.controller.loop_stall_warn_s <= cfg.controller.loop_period_s:
+        raise ConfigError("controller.loop_stall_warn_s must be > controller.loop_period_s")
     if cfg.relay.heartbeat_timeout_s and cfg.relay.heartbeat_timeout_s < 2 * cfg.controller.loop_period_s:
         raise ConfigError("relay.heartbeat_timeout_s must be at least 2x controller.loop_period_s")
 

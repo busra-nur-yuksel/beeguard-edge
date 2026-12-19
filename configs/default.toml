@@ -94,6 +94,9 @@ transient_window_s = 60.0
 max_detecting_s = 60.0       # hard cap of one wake-up, even with repeated PIR events
 health_check_s = 5.0         # periodic hardware + vision health check
 recheck_after_cooldown = true  # PIR still HIGH when cooldown ends -> look once more
+gc_freeze = true             # after startup: exclude the loaded models from garbage-collector
+                             # scans (full GC pauses all threads; measured up to 0.48 s)
+loop_stall_warn_s = 0.5      # tick-to-tick gap logged as a "loop_stall" event
 
 [permissions]                # REAL hardware only (mock/dry-run actuators are simulated)
 servo_motion = false         # autonomous pan-tilt motion (aim, search, homing)

@@ -314,3 +314,27 @@ def test_session_outcome_distinguishes_relay_cut(clock) -> None:  # type: ignore
 
 def test_health_ok_status_object() -> None:
     assert HealthStatus(True, "ok").ok
+
+
+# ---- loop timing monitor (loop gap investigation, 19 Dec 2026) ----------------
+
+
+def test_loop_stall_is_recorded_and_rate_limited(clock) -> None:  # type: ignore[no-untyped-def]
+    h = Harness(clock)
+    ctrl = h.ctrl
+    t = clock()
+    for gap in (0.05, 0.05, 0.6, 0.05, 0.7):  # two stalls 0.75 s apart -> one event
+        t += gap
+        ctrl._note_loop_gap(t)  # noqa: SLF001
+    assert ctrl.loop_stalls == 2
+    assert abs(ctrl.max_loop_gap_s - 0.7) < 1e-9
+    events = h.rec.of_type("loop_stall")
+    assert len(events) == 1 and events[0].data["gap_s"] == 0.6
+    t += 61.0  # after the log interval the next stall is logged again
+    ctrl._note_loop_gap(t)  # noqa: SLF001
+    assert len(h.rec.of_type("loop_stall")) == 2
+
+
+def test_loop_stall_threshold_must_exceed_period() -> None:
+    with pytest.raises(ConfigError, match="loop_stall_warn_s"):
+        sim_cfg(controller={"loop_period_s": 0.05, "loop_stall_warn_s": 0.05})

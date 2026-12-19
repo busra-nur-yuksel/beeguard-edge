@@ -27,6 +27,7 @@ Error handling:
 
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 import time
@@ -97,6 +98,19 @@ class VisionStatus(str, Enum):
     UNUSABLE = "unusable"  # camera works, but frames are rejected (dark, blurry, ...)
     PENDING = "pending"  # activated, first result not yet due
     UNRELIABLE = "unreliable"  # no fresh frame at all (camera/model failure or hang)
+
+
+def freeze_startup_heap() -> int:
+    """Collect once, then move every surviving object to the permanent generation.
+
+    The models, libraries and configuration loaded at startup live for the whole
+    run; scanning them in every full collection paused all threads (measured
+    ~0.1 s with both YOLO models on a desktop, ~0.48 s with a larger heap).
+    Objects created later are still collected normally. Returns the frozen count.
+    """
+    gc.collect()
+    gc.freeze()
+    return gc.get_freeze_count()
 
 
 class Controller:
@@ -185,6 +199,10 @@ class Controller:
         self._stop = threading.Event()
         self.ticks = 0
         self.loop_overruns = 0
+        self.loop_stalls = 0
+        self.max_loop_gap_s = 0.0
+        self._last_tick_at: float | None = None
+        self._last_stall_logged: float | None = None
 
     # ---- public API ---------------------------------------------------------
 
@@ -353,9 +371,12 @@ class Controller:
         try:
             if not self._started:
                 self.start()
+            if self._cfg.controller.gc_freeze:
+                freeze_startup_heap()
             self._notifier.ready()
             while not self._stop.is_set() and self._state is not State.SHUTDOWN:
                 t0 = self._clock()
+                self._note_loop_gap(t0)
                 self.tick()
                 # Only a completed tick feeds the systemd watchdog (K1).
                 self._notifier.watchdog()
@@ -367,6 +388,24 @@ class Controller:
                 self._stop.wait(max(0.0, period - elapsed))
         finally:
             self.shutdown("run loop exit")
+
+    STALL_LOG_INTERVAL_S = 60.0
+
+    def _note_loop_gap(self, now: float) -> None:
+        """Measure tick-to-tick gaps (the relay heartbeat is fed once per tick)."""
+        last, self._last_tick_at = self._last_tick_at, now
+        if last is None:
+            return
+        gap = now - last
+        self.max_loop_gap_s = max(self.max_loop_gap_s, gap)
+        if gap < self._cfg.controller.loop_stall_warn_s:
+            return
+        self.loop_stalls += 1
+        if self._last_stall_logged is None or now - self._last_stall_logged >= self.STALL_LOG_INTERVAL_S:
+            self._last_stall_logged = now
+            self._rec.record("loop_stall", gap_s=round(gap, 3), stalls=self.loop_stalls,
+                             heartbeat_timeout_s=self._cfg.relay.heartbeat_timeout_s,
+                             state=self._state.value)
 
     def shutdown(self, reason: str) -> None:
         """Outputs OFF first, then hardware close, then vision. Idempotent."""
@@ -388,7 +427,8 @@ class Controller:
             log.exception("vision stop failed")
         if prev is not State.SHUTDOWN:
             self._rec.record("state", src=prev.value, dst=State.SHUTDOWN.value, reason=reason)
-        self._rec.record("shutdown", reason=reason, ticks=self.ticks, overruns=self.loop_overruns)
+        self._rec.record("shutdown", reason=reason, ticks=self.ticks, overruns=self.loop_overruns,
+                         loop_stalls=self.loop_stalls, max_loop_gap_s=round(self.max_loop_gap_s, 3))
         self._rec.close()
 
     # ---- state handlers -------------------------------------------------------

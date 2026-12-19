@@ -159,6 +159,37 @@ class EventMapper:
             return []
         return [Op("human", "update", hid, {"endedAt": time_ref(e)})]
 
+    # ---- media (Stage 5E) -------------------------------------------------------------
+
+    def _on_media_saved(self, e: dict[str, Any]) -> list[Op]:
+        """Photo/video file -> a media upload op (file reference only, never the bytes).
+
+        Transfer permissions are separate from collection: animal media needs
+        ``bridge.upload_media``; human media needs ``human_safety.share_images``.
+        """
+        media_id, kind = e.get("media_id"), e.get("event_kind")
+        if not media_id or kind not in ("animal", "human") or not e.get("event_id"):
+            return []
+        if kind == "animal" and not self.cfg.bridge.upload_media:
+            return []
+        if kind == "human" and not self.cfg.human_safety.share_images:
+            return []
+        # capture time on the media thread's monotonic clock (same boot as the event line)
+        captured = time_ref(e, e.get("captured_mono")) if e.get("captured_mono") is not None else None
+        return [Op("media", "upload", str(media_id), {
+            "eventKind": kind,
+            "eventRef": e["event_id"],
+            "kind": e.get("media_kind"),
+            "file": e.get("file"),
+            "contentType": e.get("content_type"),
+            "sizeBytes": e.get("bytes"),
+            "sha256": e.get("sha256"),
+            "width": e.get("width"),
+            "height": e.get("height"),
+            "durationS": e.get("duration_s"),
+            "capturedAt": captured,
+        })]
+
 
 def resolve_times(payload: Any, resolver) -> tuple[Any, str]:  # type: ignore[no-untyped-def]
     """Replace time markers. Returns (payload, "ok" | "pending" | "unresolvable")."""

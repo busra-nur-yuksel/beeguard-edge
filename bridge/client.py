@@ -85,11 +85,24 @@ class DeviceApiClient:
             return self._request("POST", base, json={"deviceId": self.device_id, **payload})
         return self._request("PATCH", f"{base}/{external_id}", json=payload)
 
-    def upload_media(self, kind: str, external_id: str, data: bytes, content_type: str) -> dict[str, Any]:
-        base = {"threat": "/threats", "human": "/human-detections"}[kind]
-        ext = {"image/jpeg": "jpg", "image/png": "png"}[content_type]
-        return self._request("POST", f"{base}/{external_id}/media",
-                             files={"file": (f"snapshot.{ext}", data, content_type)})
+    # ---- media (Stage 5E) -----------------------------------------------------------
+
+    def announce_media(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/media", json=payload)
+
+    def media_failed(self, media_id: str, reason: str) -> dict[str, Any]:
+        return self._request("PATCH", f"/media/{media_id}", json={"status": "failed", "reason": reason[:160]})
+
+    def upload_media(self, event_kind: str, event_ref: str, data: bytes, content_type: str,
+                     form: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        """Multipart upload; the file name sent is generic (no ids or device data in it)."""
+        base = {"animal": "/threats", "human": "/human-detections"}[event_kind]
+        ext = {"image/jpeg": "jpg", "image/png": "png", "video/mp4": "mp4"}[content_type]
+        fields = {k: str(v) for k, v in form.items() if v is not None}
+        kwargs: dict[str, Any] = {"files": {"file": (f"media.{ext}", data, content_type)}, "data": fields}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return self._request("POST", f"{base}/{event_ref}/media", **kwargs)
 
     def close(self) -> None:
         self._client.close()

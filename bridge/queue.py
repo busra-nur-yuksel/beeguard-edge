@@ -132,12 +132,17 @@ class OutboxQueue:
 
     # ---- reading / delivery ------------------------------------------------------------
 
-    def due(self, limit: int = 50) -> list[QueuedOp]:
-        """Due operations, record by record (create first), oldest record first."""
+    def due(self, limit: int = 50, *, media: bool = False) -> list[QueuedOp]:
+        """Due operations, record by record (create first), oldest record first.
+
+        Two lanes: event operations (``media=False``) and media uploads (``media=True``),
+        so large uploads never hold back heartbeats, threats or human notifications.
+        """
+        lane = "o.kind = 'media'" if media else "o.kind != 'media'"
         with self._lock:
             rows = self._db.execute(
                 "SELECT o.id, o.kind, o.op, o.external_id, o.payload, o.attempts FROM ops o"
-                " WHERE o.next_attempt_at <= ?"
+                f" WHERE o.next_attempt_at <= ? AND {lane}"
                 " ORDER BY (SELECT min(id) FROM ops p WHERE p.kind=o.kind AND p.external_id=o.external_id),"
                 " (o.op != 'create'), o.id LIMIT ?", (self._clock(), limit)).fetchall()
         return [QueuedOp(r[0], r[1], r[2], r[3], json.loads(r[4]), r[5]) for r in rows]
@@ -146,6 +151,17 @@ class OutboxQueue:
         with self._lock:
             return self._db.execute("SELECT 1 FROM ops WHERE kind=? AND external_id=? AND op='create'",
                                     (kind, external_id)).fetchone() is not None
+
+    def is_dropped(self, kind: str, external_id: str) -> bool:
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM dropped WHERE kind=? AND external_id=?",
+                                    (kind, external_id)).fetchone() is not None
+
+    def events_due(self) -> int:
+        """Event (non-media) operations that are due now: media waits for them."""
+        with self._lock:
+            return int(self._db.execute("SELECT count(*) FROM ops WHERE kind != 'media' AND next_attempt_at <= ?",
+                                        (self._clock(),)).fetchone()[0])
 
     def done(self, op_id: int) -> None:
         with self._lock:

@@ -75,6 +75,7 @@ class Bridge:
         self._next_heartbeat = 0.0
         self.stats = BridgeStats()
         self._stop = threading.Event()
+        self.media = None  # bridge.media_uploader.MediaUploader (Stage 5E), set by bridge_main
         self.last_view: StatusView | None = None
         if reader.position is None:
             reader.position = queue.position()
@@ -174,14 +175,20 @@ class Bridge:
     def run(self, max_duration_s: float | None = None) -> None:
         started = self._mono()
         log.info("bridge running: backend=%s queue=%d", self.cfg.bridge.backend_url, self.queue.size())
-        while not self._stop.is_set():
-            try:
-                self.step()
-            except Exception:
-                log.exception("bridge step failed")  # keep running; local protection is unaffected
-            if max_duration_s is not None and self._mono() - started >= max_duration_s:
-                break
-            self._stop.wait(self.cfg.bridge.poll_interval_s)
+        if self.media is not None:
+            self.media.start()  # separate lane/thread: uploads never delay heartbeats or events
+        try:
+            while not self._stop.is_set():
+                try:
+                    self.step()
+                except Exception:
+                    log.exception("bridge step failed")  # keep running; local protection is unaffected
+                if max_duration_s is not None and self._mono() - started >= max_duration_s:
+                    break
+                self._stop.wait(self.cfg.bridge.poll_interval_s)
+        finally:
+            if self.media is not None:
+                self.media.stop()
         log.info("bridge stopped: sent=%d failed=%d queue=%d", self.stats.sent, self.stats.failed,
                  self.queue.size())
 

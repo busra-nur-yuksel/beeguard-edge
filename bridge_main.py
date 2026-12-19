@@ -36,7 +36,20 @@ def build_bridge(cfg, *, transport=None):  # type: ignore[no-untyped-def]
     reader = EventLogReader(resolve_path(cfg.events.directory))
     timebase = TimeBase(BOOT_ID, synced=CachedClockSync(), assume_synced_if_unknown=b.assume_clock_synced_if_unknown)
     status_path = resolve_path(cfg.telemetry.status_file) if cfg.telemetry.status_file else Path("/nonexistent")
-    return Bridge(cfg, client, queue, reader, timebase, status_path)
+    bridge = Bridge(cfg, client, queue, reader, timebase, status_path)
+    if b.upload_media or cfg.human_safety.share_images:
+        from bridge.media_uploader import MediaUploader
+        from media.store import MediaStore
+
+        m = cfg.media
+        media_dir = resolve_path(m.directory)
+        store = MediaStore(media_dir, max_bytes=int(m.max_storage_mb * 2**20), min_free_bytes=0,
+                           retention_s={"animal": m.retention_animal_days * 86400,
+                                        "human": m.retention_human_days * 86400})
+        media_client = DeviceApiClient(b.backend_url, device_id, device_key, b.request_timeout_s,
+                                       transport=transport)  # own connection: a slow upload never blocks heartbeats
+        bridge.media = MediaUploader(cfg, media_client, queue, timebase, media_dir, store=store)
+    return bridge
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
         bridge.run(max_duration_s=args.duration)
     finally:
         bridge.client.close()
+        if bridge.media is not None:
+            bridge.media.client.close()
         bridge.queue.close()
     return 0
 

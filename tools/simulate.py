@@ -56,7 +56,7 @@ SCENARIOS: dict[str, list[tuple[float, float, str, float, tuple[float, float, fl
     "camera_stall": [],
     "sequence": [(3, 15, "wild_boar", 0.91, CENTER), (50, 62, "person", 0.88, FAR_LEFT)],
 }
-PIR_AT = {"sequence": [2.0, 49.0]}
+PIR_AT = {"sequence": [2.0, 49.0], "idle": []}  # idle: no motion at all
 
 
 def make_detector(scenario: str, t0: float) -> ScriptedDetector:

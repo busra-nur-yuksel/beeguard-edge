@@ -112,35 +112,26 @@ def _timing_cfg(tmp_path):  # type: ignore[no-untyped-def]
                    pir={"debounce_s": 0.0}, events={"directory": str(tmp_path)})
 
 
-@pytest.fixture(scope="module")
-def unloaded_tick_rate(tmp_path_factory) -> float:  # type: ignore[no-untyped-def]
-    """Tick rate of the same loop without extra load, measured in the same environment.
-
-    Windows timers round each wait up to ~15.6 ms, and the host (e.g. a running
-    Docker/WSL VM) changes that further: the unloaded loop measured ~23 ticks/s
-    on an idle desktop and ~21 ticks/s with Docker Desktop running. An absolute
-    ticks/s floor therefore measured the machine, not the property under test.
-    """
-    cfg = _timing_cfg(tmp_path_factory.mktemp("baseline"))
-    stamps, _ctrl, _rec = _run_timed(cfg, ScriptedDetector(lambda _f: [det(BOAR)]), 3.0)
-    return len(stamps) / 3.3
-
-
-def _assert_loop_kept_pace(stamps, ctrl, rec, seconds: float, baseline: float) -> None:  # type: ignore[no-untyped-def]
-    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-    # Safety requirement (absolute): the heartbeat, fed once per tick, must never come
-    # close to its timeout -> worst gap below HALF the heartbeat timeout. Not scaled.
-    assert max(gaps) < HEARTBEAT_S / 2, f"worst loop gap {max(gaps):.3f}s"
-    # Throughput (relative): the load must not slow the loop by more than 10 %
-    # compared with the unloaded loop in the same environment.
-    rate = len(stamps) / (seconds + 0.3)
-    assert rate >= 0.9 * baseline, f"{rate:.1f} ticks/s vs unloaded {baseline:.1f} ticks/s"
+def _assert_loop_kept_pace(stamps, ctrl, rec) -> None:  # type: ignore[no-untyped-def]
+    gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
+    p95 = gaps[int(len(gaps) * 0.95)]
+    # Safety (absolute): the heartbeat, fed once per tick, must never come close to its
+    # timeout -> worst gap below HALF the heartbeat timeout. Not scaled by TIME_SCALE.
+    assert gaps[-1] < HEARTBEAT_S / 2, f"worst loop gap {gaps[-1]:.3f}s"
+    # Stalls (absolute): 95 % of the gaps below a QUARTER of the heartbeat timeout.
+    # Windows timers round each 20 ms wait up to 31-47 ms; a full GC over an unfrozen
+    # heap (140-170 ms each, see the control experiment) pushes p95 far above this.
+    # (A mean ticks/s comparison was dropped on 19 Dec 2026: with Docker/WSL running it
+    # varied 12-23 ticks/s between runs even on the older, previously passing commit,
+    # i.e. it measured host scheduling, not the loop.)
+    assert p95 < HEARTBEAT_S / 4, f"p95 loop gap {p95:.3f}s"
+    assert len(stamps) > 20  # the loop really ran
     assert ctrl.max_loop_gap_s < HEARTBEAT_S / 2
     assert not rec.of_type("loop_stall")
     assert not any(e.data.get("reason") == "heartbeat lost" for e in rec.of_type("deterrence_stopped"))
 
 
-def test_control_loop_keeps_pace_under_cpu_heavy_inference(tmp_path, unloaded_tick_rate) -> None:  # type: ignore[no-untyped-def]
+def test_control_loop_keeps_pace_under_cpu_heavy_inference(tmp_path) -> None:  # type: ignore[no-untyped-def]
     """A detector that burns CPU *while holding the GIL* must not starve the loop."""
 
     def burn(_fid: int):  # type: ignore[no-untyped-def]
@@ -151,10 +142,10 @@ def test_control_loop_keeps_pace_under_cpu_heavy_inference(tmp_path, unloaded_ti
         return [det(BOAR)]
 
     stamps, ctrl, rec = _run_timed(_timing_cfg(tmp_path), ScriptedDetector(burn), 3.0)
-    _assert_loop_kept_pace(stamps, ctrl, rec, 3.0, unloaded_tick_rate)
+    _assert_loop_kept_pace(stamps, ctrl, rec)
 
 
-def test_full_garbage_collection_does_not_stall_the_loop(tmp_path, unloaded_tick_rate) -> None:  # type: ignore[no-untyped-def]
+def test_full_garbage_collection_does_not_stall_the_loop(tmp_path) -> None:  # type: ignore[no-untyped-def]
     """Root cause of the 0.42 s loop gap: a full GC over a large live heap pauses
     every thread (measured 0.48 s gaps with a heap like this one without gc_freeze).
     Controller.run freezes the startup heap, so full collections stay short.
@@ -184,7 +175,7 @@ def test_full_garbage_collection_does_not_stall_the_loop(tmp_path, unloaded_tick
     assert len(heap) == 1_000_000
     assert len(pauses) >= 10
     assert max(pauses) < 0.1, f"full GC took {max(pauses):.3f}s"
-    _assert_loop_kept_pace(stamps, ctrl, rec, 3.0, unloaded_tick_rate)
+    _assert_loop_kept_pace(stamps, ctrl, rec)
 
 
 def test_without_gc_freeze_full_collections_do_stall(tmp_path) -> None:  # type: ignore[no-untyped-def]

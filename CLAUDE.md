@@ -35,7 +35,7 @@ Röle mantığı: HIGH = OFF, LOW = ON. Başlangıçta, hata halinde ve kapanı�
 - Servolar 90 derece merkezlendi; 75–105 derece aralığı yüksüz denendi. Bu aralık yüklü mekanizma için güvenlik garantisi değildir.
 - Kamera sensörü algılanıyor ancak frame start timeout nedeniyle görüntü alınamıyor. Kamera adaptörü, kayıtlı video ve mock kaynakları ile geliştirme devam etmeli.
 - Projektör mekanik montajı, yüklü servo testi, kablo sabitleme, bütünleşik güç/işlev testi bekliyor.
-- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı), Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) Aşama 4 (çok hedefli takip, kapalı çevrimli yönelme, yeniden arama, durum olayları) ve teknik denetim düzeltmeleri (19 Aralık 2026) yazılımı yalnızca Windows'ta mock backend'ler ve simülasyonla test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
+- Aşama 1 (donanım katmanı), Aşama 2 (controller, durum makinesi, politika, olay kaydı), Aşama 3 (kamera/video/görüntü kaynakları, kalite kapısı, YOLO adaptörleri, insan güvenlik dedektörü, ölçüm araçları) Aşama 4 (çok hedefli takip, kapalı çevrimli yönelme, yeniden arama, durum olayları) ve teknik denetim düzeltmeleri (19 Aralık 2026) ile Aşama 5 (bulut köprüsü, backend ve mobil entegrasyonu, 19 Aralık 2026) yazılımı yalnızca Windows'ta mock backend'ler, simülasyon ve yerel Docker backend'iyle test edildi; Raspberry Pi üzerinde henüz çalıştırılmadı. Picamera2 kaynağı yalnızca sahte kütüphaneyle test edildi.
 - YOLO modelleri Windows'ta gerçek çıkarımla çalıştırıldı (entegrasyon). Veri seti görüntüleri üzerindeki ölçümler saha doğrulaması değildir; görüntülerin eğitimde kullanılıp kullanılmadığı bilinmiyor.
 - Fiziksel test sonucu olmadan PASS yazma. Donanım arızasını yazılımla gizleme.
 
@@ -108,6 +108,22 @@ Gelecek Ar-Ge kapsamı (şimdilik arayüz/extension point, fiziksel olarak mevcu
   - Güvenlik koşulları: siren için `siren_with_human_validated` (güvenli ses şiddeti ve maruz kalma mesafesi, Aşama 6); projektör için `light_with_human_validated` ve insanın ışın eksenine `light_beam_clearance` kadar uzak olması (yer tutucu değer). İkisi de varsayılan olarak `false`; bu yüzden Aşama 6'ya kadar insan görüldüğünde iki çıkış da kapanır.
   - İnsan kontrolünden geçmemiş karede güvenlik doğrulanamaz; caydırma başlamaz veya kapanır.
   - Watchdog, süre sınırları, cooldown, saatlik sınır, servo hız ve açı sınırları değişmedi. İnsan varken otomatik merkeze dönüş ve yeniden arama yapılmaz.
+- Aşama 5 kararları ve sonuçları (19 Aralık 2026):
+  - **Köprü.** `bridge/` ve `bridge_main.py` ayrı bir süreçtir; HTTPS REST ile mevcut FastAPI cihaz API'sini kullanır, MQTT yoktur. Güvenlik süreci ağ kodu içermez (testle doğrulanır). Köprü yalnızca olay kaydını ve `state/status.json` dosyasını okur; cihaza komut göndermez. systemd servisinde `gpio` grubu yoktur ve `PrivateDevices=yes` ayarlıdır.
+  - **Sözleşme.** `docs/integration/contract.md`; telemetri şeması `beeguard.status/3`.
+    - Hayvan bölümü kimliği `episode_id`, backend'in `externalEventId` alanıdır ve idempotent davranılır.
+    - Caydırma sonucu dürüst bildirilir (`not_applied` / `no_longer_visible` / `still_detected` / `unknown`).
+    - PIR tek başına ve insan hiçbir zaman tehdit olarak gönderilmez.
+  - **Zaman.** Pi'de RTC yok. Aynı boot'ta NTP senkronu beklenir; başka bir boot'tan gelen senkronsuz olay gönderilmez ve sayılır. Field profili `https://` ister ve `assume_clock_synced_if_unknown` ayarını reddeder.
+  - **Kuyruk.** Kalıcı SQLite, boyutu sınırlı, üstel geri çekilmeli. Bayat veya eksik durum dosyası hiçbir zaman "sağlıklı" bildirilmez.
+  - **Mobil platform (`E:\beeguard`) değişiklikleri.**
+    - U3: "Güvende" için çevrimiçi cihaz ve çalışan kamera ile algılama gerekir.
+    - U4: `backend/config/animal_classes.beeguard.json`: ayı kritik, yaban domuzu yüksek, porsuk yüksek, sansar orta, kirpi düşük. Bunlar yapılandırılabilir başlangıç değerleridir, bilimsel olarak doğrulanmış değildir. Tilki tutuldu ama model sınıfı olarak gösterilmez.
+    - U11: cihaz başına hız sınırı.
+    - İnsan bildirimi yalnızca sahibine gider, kolektif uyarı yoktur.
+    - 5D: heartbeat `systemStatus` (beyaz liste) ve mobil "Sistem izleme" kartı.
+  - **Ertelenenler.** Gerçek görüntü yükleme kapalı (`bridge.upload_snapshots = false`, `human_safety.share_images = false`); cihazda anlık görüntü hattı henüz yok. Gerçek kamera yayını Aşama 6 sonrasına ertelendi (simülasyon yayınıyla test edildi). Edge ajanı Pi'de çalıştırılmaz.
+  - **Döngü zamanlama testi.** Ortalama tick hızı karşılaştırması kaldırıldı: Docker/WSL çalışırken eski, daha önce geçen commit'te de 12–23 tick/sn arasında oynadı, yani makineyi ölçüyordu. Yerine p95 aralık < heartbeat süresinin dörtte biri geldi. Bu ölçütün GC duraklamasını yakaladığı kanıtlandı: freeze kapalıyken p95 = 0,187 sn. Mutlak en uzun aralık sınırı (< heartbeat süresinin yarısı) değişmedi.
 - Geliştirme sırası değişikliği (19 Aralık 2026, kullanıcı onaylı): Teknik denetim ve hata düzeltme aşaması onaylandı. Sıra şöyle değişti: Aşama 5 mobil uygulama entegrasyonu (simülasyon), Aşama 6 fiziksel testler ve kalibrasyon, Aşama 7 uçtan uca sistem testleri. Daha önce "Aşama 5" olarak anılan fiziksel test işleri artık Aşama 6'dır. Mobil uygulamanın kaynak kodu kullanıcı tarafından verilecek; entegrasyon kodu, iki projenin mimarisi incelenip plan onaylanmadan yazılmaz.
 - Aşama 4 kararları (18 Aralık 2026):
   - Kapalı çevrimli yönelme: pinhole modeliyle piksel→açı, yakalama anındaki platform pozisyonuna göre gecikme telafisi, kazanç ≤ 1, kare başı adım sınırı, deadband (1°) < devam histerezisi (2°) < nişan toleransı (3°), iz merkezinde EMA. Tüm kalibrasyon değerleri yer tutucudur; `aiming.calibrated = false` iken gerçek donanımda caydırma reddedilir.

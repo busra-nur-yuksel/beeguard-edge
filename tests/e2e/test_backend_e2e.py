@@ -218,11 +218,16 @@ def test_idle_healthy_device_is_safe_and_stopped_controller_is_not(tmp_path, use
             # the first snapshot precedes the first health check (camera "unknown" = not yet verified)
             wait_for(lambda: (lambda d: d["detectionStatus"] == "running" and d["cameraStatus"] == "online")(
                 device(users["demo"], run.device_id)), timeout=30)
+            ss = device(users["demo"], run.device_id)["systemStatus"]  # Stage 5D
+            assert ss["controllerRunning"] is True and ss["state"] == "IDLE" and ss["simulated"] is True
+            assert ss["servo"]["positionSource"] == "commanded" and ss["humanSafetyActive"] is False
+            assert ss["outputs"] == {"light": False, "siren": False} and ss["cameraHealthy"] is True
         finally:
             sim.kill()  # abrupt stop: no SHUTDOWN snapshot -> the status file goes stale
             sim.wait(10)
         wait_for(lambda: device(users["demo"], run.device_id)["detectionStatus"] == "error", timeout=40)
         assert apiary_status(users["demo"], run.device_id) != "safe"
+        assert device(users["demo"], run.device_id)["systemStatus"]["controllerRunning"] is False
     finally:
         run.stop()
 

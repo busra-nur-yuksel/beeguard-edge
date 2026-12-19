@@ -2,11 +2,11 @@
 
 BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
 
-> **Durum: Aşama 4 ve teknik denetim/hata düzeltme aşaması tamamlandı ve onaylandı (19 Aralık 2026).**
+> **Durum: Aşama 5 (mobil uygulama entegrasyonu, simülasyonda) tamamlandı; 19 Aralık 2026. Onay bekliyor.**
 >
 > **Geliştirme planı (19 Aralık 2026'da güncellendi):**
 >
-> - Aşama 5: mobil uygulama entegrasyonu, simülasyonda (onaylandı; devam ediyor). Alt aşamalar: 5A veri sözleşmesi, 5B bulut köprüsü, 5C backend ve mobil entegrasyonu, 5D gelişmiş cihaz izleme. Mevcut mobil platform (`E:eeguard`) korunur, sıfırdan yazılmaz.
+> - Aşama 5: mobil uygulama entegrasyonu, simülasyonda (tamamlandı). Alt aşamalar: 5A veri sözleşmesi, 5B bulut köprüsü, 5C backend ve mobil entegrasyonu, 5D gelişmiş cihaz izleme. Mevcut mobil platform (`E:\beeguard`) korundu, sıfırdan yazılmadı. Entegrasyon yalnızca mock donanım ve yerel Docker backend'iyle test edildi; fiziksel telefonda push ve QR testi yapılmadı.
 > - Aşama 6: fiziksel testler ve kalibrasyon.
 > - Aşama 7: uçtan uca sistem testleri.
 >
@@ -372,13 +372,15 @@ Olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched
 
 ## Bulut köprüsü ve mobil uygulama (Aşama 5)
 
-- **Ayrı süreç.** Güvenlik süreci (`main.py`) ağ kodu içermez; bunu bir test doğrular. Köprü (`bridge_main.py`) controller'ın yazdığı olay kaydını (`logs/events-*.jsonl`) ve durum dosyasını (`state/status.json`) okur ve backend'in cihaz API'sine HTTPS ile gönderir (`E:eeguard` platformu).
+- **Ayrı süreç.** Güvenlik süreci (`main.py`) ağ kodu içermez; bunu bir test doğrular. Köprü (`bridge_main.py`) controller'ın yazdığı olay kaydını (`logs/events-*.jsonl`) ve durum dosyasını (`state/status.json`) okur ve backend'in cihaz API'sine HTTPS ile gönderir (`E:\beeguard` platformu).
 - **Uzaktan komut yok.** Köprü cihaza komut iletmez. Hazırlanan systemd servisinde `gpio` grubu yoktur ve `PrivateDevices=yes` ayarlıdır; bu yüzden köprü röle veya servo süremez.
 - **Bağlantı kopması.** Yerel koruma etkilenmez. Olaylar kalıcı ve boyutu sınırlı SQLite kuyruğunda bekler, üstel geri çekilmeyle yeniden denenir ve orijinal zamanlarıyla gönderilir. Backend `externalEventId` (bölüm kimliği) ile idempotent olduğundan tekrar gönderim çift kayıt üretmez.
 - **Sağlık bildirimi.** Durum dosyası yoksa, bayatsa veya başka bir boot'tan kalmışsa köprü heartbeat'te hiçbir zaman "sağlıklı" bildirmez (`detectionStatus = "error"`).
 - **Zaman.** Pi'de RTC yok. NTP senkronu olmadan aynı boot'taki olaylar bekletilir; başka bir boot'tan gelen senkronsuz olaylar gönderilmez ve sayılır. Ayrıntı: [docs/integration/contract.md](docs/integration/contract.md).
 - **Gönderilmeyenler.** PIR hareketi tek başına tehdit olarak gönderilmez. İnsan için yalnızca sahibine bildirim gider; konum, görüntü ve sayı gönderilmez. Gerçek görüntü yükleme kapalıdır (`bridge.upload_snapshots = false`).
 - **Gizli bilgi.** Cihaz anahtarı `state/bridge_credentials.json` dosyasında (`chmod 600`) tutulur. Bu dosya git'e, loglara ve telemetriye girmez; bunu da bir test doğrular.
+- **İnsan bildirimi.** İnsan algılandığında yalnızca cihaz sahibine bildirim gider (`POST /device-api/human-detections`). Kolektif uyarı yoktur; insan hiçbir zaman tehdit olarak kaydedilmez.
+- **Gelişmiş cihaz izleme (5D).** Heartbeat, `systemStatus` (`beeguard.device-status/1`) alanını taşır. Backend yalnızca beyaz listedeki alanları saklar; mobil cihaz detay ekranında "Sistem izleme" kartı olarak görünür. Servo açıları komut değeridir, ölçülmüş konum değildir.
 - **Çalıştırma (simülasyon):** [docs/integration/simulation.md](docs/integration/simulation.md).
 
 ## Fiziksel testler (opt-in)

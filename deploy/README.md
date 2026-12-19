@@ -21,6 +21,7 @@ Bu katmanların hiçbiri sigortanın ve fiziksel olarak doğrulanmış bir fail-
 5. `sudo cp deploy/systemd/watchdog.conf /etc/systemd/system.conf.d/beeguard-watchdog.conf`, ardından `sudo systemctl daemon-reexec`.
 6. `sudo cp deploy/systemd/beeguard.service /etc/systemd/system/`, ardından `sudo systemctl daemon-reload`.
 7. Servisi önce **elle** başlatın: `sudo systemctl start beeguard`. `enable` komutunu ancak güvenlik testlerinden sonra çalıştırın.
+7b. Bulut köprüsü (isteğe bağlı, Aşama 5): `deploy/systemd/beeguard-bridge.service` dosyasını kopyalayın. Cihaz kimliğini `state/bridge_credentials.json` dosyasına yazın (`chmod 600`). `configs/site.toml` içinde `[bridge] enabled = true` ve `https://` backend adresi olmalı. Köprü `gpio` grubunda değildir ve `PrivateDevices=yes` ile çalışır.
 8. Watchdog testi (projektör ve siren **bağlı değilken**, röle LED'iyle):
    - `sudo kill -STOP $(pidof python)`: yaklaşık 5 saniye içinde servis öldürülmeli ve `relays-off.sh` çalışmalı.
    - `kill -9` ile süreç sonlandırıldığında `ExecStopPost` çalışmalı.

@@ -17,7 +17,10 @@ ultralytics>=8.4.184,<8.5
 # numpy 1.x. A numpy 2.x wheel inside the venv breaks them (ABI), so pin < 2 there.
 numpy>=1.24,<2; sys_platform == "linux" and platform_machine == "aarch64"
 
-psutil>=5.9   # benchmark CPU/RAM metrics (optional at runtime)
+psutil>=5.9   # benchmark CPU/RAM metrics (optional at runtime); boot id on non-Linux
+
+# Cloud bridge only (bridge_main.py, Stage 5). The safety controller never imports it.
+httpx>=0.28,<0.29
 
 # Camera (Pi only): Picamera2 is NOT installed with pip:
 #   sudo apt install python3-picamera2

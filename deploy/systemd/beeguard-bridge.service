@@ -1,0 +1,42 @@
+# BeeGuard cloud bridge (PREPARED, NOT INSTALLED). Stage 5B.
+#
+# Separate process from beeguard.service: it only READS the controller's event
+# log and status file and talks to the backend device API over HTTPS. If it
+# crashes or the network is down, local protection is unaffected; its SQLite
+# queue keeps the events until delivery.
+#
+# Hardening: no gpio group and PrivateDevices=yes -> the bridge cannot open
+# /dev/gpiochip* or I2C, i.e. it cannot drive relays or servos even if it had
+# a bug. Writable paths are limited to state/ (queue, credentials).
+
+[Unit]
+Description=BeeGuard cloud bridge (backend device API)
+After=network-online.target beeguard.service
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=busra
+Group=busra
+WorkingDirectory=/home/busra/BeeGuard
+ExecStart=/home/busra/beeguard-env/bin/python bridge_main.py --config configs/site.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/busra/BeeGuard/state
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Device key: state/bridge_credentials.json (chmod 600, owner busra); never in git or logs.
+
+[Install]
+WantedBy=multi-user.target

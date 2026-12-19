@@ -79,6 +79,11 @@ class TimeBase:
             return "pending", None
         return "unresolvable", None
 
+    def resolve_status(self, status: dict) -> tuple[Resolution, str | None]:  # type: ignore[type-arg]
+        """Time of a status snapshot (its own boot_id / mono / wall / clock_synced)."""
+        return self.resolve(Stamp(str(status.get("boot_id", "")), float(status.get("mono") or 0.0),
+                                  status.get("wall"), status.get("clock_synced")))
+
     def same_boot_age(self, mono: float, boot_id: str) -> float | None:
         """Seconds since ``mono`` if recorded on this boot (else None)."""
         if boot_id != self.boot_id:

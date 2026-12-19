@@ -38,7 +38,8 @@ core/
   faults.py             Geçici hata sayacı (pencere aşılırsa FAULT)
   events.py             JSON Lines olay kaydı (bloklamayan yazıcı thread'i)
   aiming.py             Kamera geometrisi, gecikme telafisi, kapalı çevrimli yönelme, yeniden arama
-  telemetry.py          Durum mesajı (şema beeguard.status/2) ve sınırlı outbox
+  telemetry.py          Durum mesajı (şema beeguard.status/3) ve sınırlı outbox
+  status_file.py        Köprü için periyodik durum dosyası (bloklamayan yazıcı thread'i)
   persist.py            Kalıcı durum dosyası (aktivasyon geçmişi, cooldown)
   sdnotify.py           systemd READY/WATCHDOG/STOPPING bildirimi (bağımlılıksız)
   runtime.py            Config → donanım + vision + kayıt + controller
@@ -49,13 +50,22 @@ vision/
   detector.py           YOLO yaban hayatı + COCO insan dedektörü, SafetyDetector
   tracking.py           Çok hedefli iz takibi, histerezisli kararlı hedef seçimi
   worker.py             Arka plan yakalama/kalite/çıkarım thread'i (controller'ı bloklamaz)
+bridge/                 Bulut köprüsü (AYRI SÜREÇ, Aşama 5): olay kaydı + durum dosyası → backend cihaz API'si
+  mapping.py            Olay → API eşlemesi (saf)
+  timebase.py           Monotonic/NTP zaman kuralları (Pi'de RTC yok)
+  queue.py              Kalıcı ve sınırlı SQLite kuyruğu, backoff, birleştirme
+  source.py             JSONL okuyucu (döndürme, saklama, yarım satır) ve durum dosyası tazeliği
+  heartbeat.py          Heartbeat ve genişletilmiş cihaz durumu (5D)
+  client.py, runner.py  httpx istemcisi ve köprü döngüsü
+bridge_main.py          Köprü giriş noktası
 tools/
   benchmark.py          Performans ölçümü (Pi 4 için): gecikme, FPS, CPU, RAM, sıcaklık
   evaluate.py           YOLO formatlı klasörde çevrimdışı algılama kontrolü
   sysmon.py             Sistem kaynak örnekleyici
 configs/wildlife.toml   Model, sınıf eşleme ve tür politikaları overlay'i
 deploy/                 systemd servisi, watchdog, röle-kapat betiği, boot ayarı (HAZIRLANDI, UYGULANMADI)
-docs/telemetry/         status.schema.json (mobil uygulama için JSON Schema)
+docs/telemetry/         status.schema.json (beeguard.status/3, JSON Schema)
+docs/integration/       Backend veri sözleşmesi ve mobil entegrasyon dokümanları (Aşama 5)
 docs/detection_todo.md  Algılama yapılacaklar listesi (yeniden eğitim yok)
 tests/                  Donanımsız unit, controller ve gerçek zamanlı entegrasyon testleri
 tests/physical/         Opt-in fiziksel testler (--run-physical)
@@ -359,6 +369,17 @@ Olay türleri: `status`, `target_aimed`, `target_out_of_reach`, `target_switched
 - **Boot sırasındaki pin durumu.** Pi açılırken GPIO17/22 varsayılan olarak giriş ve pull-down durumundadır. Boot güvenliği (`gpio=17,22=op,dh`) kabul edildi, ama henüz uygulanmadı.
 - **Süreç kapandığında pin durumu.** Süreç sonlandığında pinler serbest kalır ve çekirdek bunları giriş moduna döndürebilir.
 - **Sigorta ve kontaklar.** Uygun sigorta ve röle kontak kapasitesi fiziksel olarak doğrulanmalıdır.
+
+## Bulut köprüsü ve mobil uygulama (Aşama 5)
+
+- **Ayrı süreç.** Güvenlik süreci (`main.py`) ağ kodu içermez; bunu bir test doğrular. Köprü (`bridge_main.py`) controller'ın yazdığı olay kaydını (`logs/events-*.jsonl`) ve durum dosyasını (`state/status.json`) okur ve backend'in cihaz API'sine HTTPS ile gönderir (`E:eeguard` platformu).
+- **Uzaktan komut yok.** Köprü cihaza komut iletmez. Hazırlanan systemd servisinde `gpio` grubu yoktur ve `PrivateDevices=yes` ayarlıdır; bu yüzden köprü röle veya servo süremez.
+- **Bağlantı kopması.** Yerel koruma etkilenmez. Olaylar kalıcı ve boyutu sınırlı SQLite kuyruğunda bekler, üstel geri çekilmeyle yeniden denenir ve orijinal zamanlarıyla gönderilir. Backend `externalEventId` (bölüm kimliği) ile idempotent olduğundan tekrar gönderim çift kayıt üretmez.
+- **Sağlık bildirimi.** Durum dosyası yoksa, bayatsa veya başka bir boot'tan kalmışsa köprü heartbeat'te hiçbir zaman "sağlıklı" bildirmez (`detectionStatus = "error"`).
+- **Zaman.** Pi'de RTC yok. NTP senkronu olmadan aynı boot'taki olaylar bekletilir; başka bir boot'tan gelen senkronsuz olaylar gönderilmez ve sayılır. Ayrıntı: [docs/integration/contract.md](docs/integration/contract.md).
+- **Gönderilmeyenler.** PIR hareketi tek başına tehdit olarak gönderilmez. İnsan için yalnızca sahibine bildirim gider; konum, görüntü ve sayı gönderilmez. Gerçek görüntü yükleme kapalıdır (`bridge.upload_snapshots = false`).
+- **Gizli bilgi.** Cihaz anahtarı `state/bridge_credentials.json` dosyasında (`chmod 600`) tutulur. Bu dosya git'e, loglara ve telemetriye girmez; bunu da bir test doğrular.
+- **Çalıştırma (simülasyon):** [docs/integration/simulation.md](docs/integration/simulation.md).
 
 ## Fiziksel testler (opt-in)
 

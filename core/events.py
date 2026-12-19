@@ -25,10 +25,21 @@ log = logging.getLogger(__name__)
 
 
 def read_boot_id() -> str:
-    """Linux boot id (changes on every boot); a random id elsewhere."""
+    """Linux boot id (changes on every boot).
+
+    Elsewhere (Windows development) the system boot time, so that separate
+    processes - controller and cloud bridge - agree on "same boot" and can
+    compare monotonic timestamps. Random only if even that is unavailable.
+    """
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
+        pass
+    try:
+        import psutil
+
+        return f"nonlinux-{int(psutil.boot_time() // 10)}"
+    except Exception:
         return "nonlinux-" + uuid.uuid4().hex[:12]
 
 
@@ -43,6 +54,27 @@ def clock_synchronized() -> bool | None:
     return None
 
 
+class CachedClockSync:
+    """clock_synchronized() checked at most every ``ttl_s`` (it touches the file system).
+
+    Call it from writer threads, never from the control loop.
+    """
+
+    def __init__(self, ttl_s: float = 10.0, probe=clock_synchronized, clock: Clock = DEFAULT_CLOCK) -> None:  # type: ignore[no-untyped-def]
+        self._ttl = ttl_s
+        self._probe = probe
+        self._clock = clock
+        self._value: bool | None = None
+        self._at: float | None = None
+
+    def __call__(self) -> bool | None:
+        now = self._clock()
+        if self._at is None or now - self._at >= self._ttl:
+            self._value = self._probe()
+            self._at = now
+        return self._value
+
+
 @dataclass(frozen=True)
 class Event:
     type: str
@@ -52,9 +84,9 @@ class Event:
     seq: int = 0
     run_id: str = ""
 
-    def to_json(self) -> str:
+    def to_json(self, clock_synced: bool | None = None) -> str:
         head = {"type": self.type, "seq": self.seq, "run_id": self.run_id, "boot_id": BOOT_ID,
-                "wall": self.wall, "mono": round(self.mono, 4)}
+                "wall": self.wall, "mono": round(self.mono, 4), "clock_synced": clock_synced}
         return json.dumps({**head, **self.data}, ensure_ascii=False, default=str)
 
 
@@ -124,6 +156,7 @@ class JsonlRecorder:
         self._max_total = int(max_total_mb * 2**20)
         self._retention_s = retention_days * 86400
         self.run_id = uuid.uuid4().hex[:12]
+        self._clock_synced = CachedClockSync()
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._queue: queue.Queue[Event | None] = queue.Queue(maxsize=max_queue)
@@ -165,7 +198,7 @@ class JsonlRecorder:
             index += 1
 
     def _write(self, event: Event) -> None:
-        line = event.to_json() + "\n"
+        line = event.to_json(self._clock_synced()) + "\n"
         target = self._target_path() if self._fh is None or self._needs_switch() else self._path
         if target != self._path:
             self._close_file()

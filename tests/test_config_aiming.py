@@ -34,6 +34,7 @@ def test_field_profile_requires_aiming_calibration() -> None:
     with pytest.raises(ConfigError, match="aiming.calibrated"):
         parse_config(raw)
     raw["aiming"] = {"calibrated": True}
+    raw["bridge"]["backend_url"] = "https://backend.example"  # field profile: https (Stage 5)
     assert parse_config(raw).aiming.calibrated
 
 

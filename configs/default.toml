@@ -107,6 +107,23 @@ light_with_human_validated = false  # Stage 6: projector verified safe with a hu
 siren_with_human_validated = false  # Stage 6: siren sound level + exposure distance verified
 light_beam_clearance = 0.25  # PLACEHOLDER: human must be this far (image fraction) from the boresight
 
+[bridge]                     # cloud bridge: separate process (python bridge_main.py), Stage 5
+enabled = false
+backend_url = "http://localhost:8000"   # https:// required on the field profile
+credentials_file = "state/bridge_credentials.json"  # {"deviceId": ..., "deviceKey": ...}; chmod 600, never in git
+queue_path = "state/bridge_queue.sqlite3"
+queue_max_ops = 5000         # bounded durable queue (oldest updates dropped first)
+heartbeat_interval_s = 30.0  # backend: offline after 90 s without heartbeat
+update_interval_s = 10.0     # lastSeenAt updates per threat (backend expires after 300 s)
+status_stale_s = 20.0        # older status file -> controller NOT running (reported as error)
+request_timeout_s = 10.0
+poll_interval_s = 1.0
+max_backoff_s = 600.0
+require_https = false
+assume_clock_synced_if_unknown = false  # Windows simulation only; refused on the field profile
+firmware_version = "beeguard-firmware-0.5"
+upload_snapshots = false     # real image upload stays off
+
 [permissions]                # REAL hardware only (mock/dry-run actuators are simulated)
 servo_motion = false         # autonomous pan-tilt motion (aim, search, homing)
 human_tracking = false       # follow a detected human with the platform (also needs servo_motion)
@@ -119,9 +136,11 @@ siren_environment_validated = false  # siren is omnidirectional, the camera is n
 enabled = true
 state_file = "state/beeguard_state.json"
 
-[telemetry]                  # status messages for a future mobile app (no network yet)
+[telemetry]                  # status messages; the control process itself has no network code
 device_id = "beeguard-prototype"
 outbox_size = 200
+status_file = "state/status.json"  # periodic snapshot read by the cloud bridge ("" = off)
+status_interval_s = 5.0      # in every state (IDLE, FAULT ...); the bridge reports stale files as errors
 
 [vision]
 source = "mock"              # Stage 2: mock only; "camera" / "video" in Stage 3

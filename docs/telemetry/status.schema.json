@@ -1,80 +1,394 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "beeguard.status/2",
+  "$id": "beeguard.status/3",
   "title": "BeeGuard status message",
-  "description": "Periodic device status (core/telemetry.py). Angles: logical degrees (0 = calibrated center). Image positions: normalized 0..1. 'wall' is only trustworthy when clock_synced is true (the Raspberry Pi has no RTC). No images or human positions are included.",
+  "description": "Periodic device status (core/telemetry.py), written to the event log and to the status file read by the cloud bridge. Angles: logical degrees (0 = calibrated center); servo angles are COMMANDED (no position feedback). Image positions: normalized 0..1. 'wall' is only trustworthy when clock_synced is true (the Raspberry Pi has no RTC). No images, no human positions and no human counts are included.",
   "type": "object",
-  "required": ["schema", "device_id", "boot_id", "mono", "wall", "clock_synced", "state",
-               "live_actuators", "target", "tracks", "aim", "servo", "deterrence", "health", "fault"],
+  "required": [
+    "schema",
+    "device_id",
+    "boot_id",
+    "run_id",
+    "mono",
+    "wall",
+    "clock_synced",
+    "state",
+    "live_actuators",
+    "mode",
+    "target",
+    "tracks",
+    "episode",
+    "aim",
+    "servo",
+    "deterrence",
+    "permissions",
+    "human",
+    "health",
+    "health_alerts",
+    "loop",
+    "fault"
+  ],
   "properties": {
-    "schema": {"const": "beeguard.status/2"},
-    "seq": {"type": "integer", "minimum": 1, "description": "added by TelemetryOutbox"},
-    "device_id": {"type": "string", "minLength": 1, "maxLength": 64},
-    "boot_id": {"type": "string"},
-    "mono": {"type": "number"},
-    "wall": {"type": "string"},
-    "clock_synced": {"type": ["boolean", "null"]},
-    "state": {"enum": ["IDLE", "DETECTING", "TRACKING", "DETERRENCE", "COOLDOWN", "FAULT", "SHUTDOWN"]},
-    "live_actuators": {"type": "boolean"},
+    "schema": {
+      "const": "beeguard.status/3"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "added by TelemetryOutbox"
+    },
+    "device_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "boot_id": {
+      "type": "string"
+    },
+    "mono": {
+      "type": "number"
+    },
+    "wall": {
+      "type": "string"
+    },
+    "clock_synced": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "state": {
+      "enum": [
+        "IDLE",
+        "DETECTING",
+        "TRACKING",
+        "DETERRENCE",
+        "COOLDOWN",
+        "FAULT",
+        "SHUTDOWN"
+      ]
+    },
+    "live_actuators": {
+      "type": "boolean"
+    },
     "target": {
-      "type": ["object", "null"],
-      "required": ["track_id", "label", "confidence", "center", "bbox", "visible"],
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "track_id",
+        "label",
+        "confidence",
+        "center",
+        "bbox",
+        "visible"
+      ],
       "properties": {
-        "track_id": {"type": "integer"},
-        "label": {"type": "string"},
-        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "center": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-        "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
-        "visible": {"type": "boolean"}
+        "track_id": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "center": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "bbox": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "visible": {
+          "type": "boolean"
+        }
       }
     },
-    "tracks": {"type": "integer", "minimum": 0},
+    "tracks": {
+      "type": "integer",
+      "minimum": 0
+    },
     "aim": {
-      "type": ["object", "null"],
-      "required": ["error_deg", "aimed", "moving", "out_of_reach"],
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "error_deg",
+        "aimed",
+        "moving",
+        "out_of_reach"
+      ],
       "properties": {
-        "error_deg": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-        "aimed": {"type": "boolean"},
-        "moving": {"type": "boolean"},
-        "out_of_reach": {"type": "boolean"}
+        "error_deg": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "aimed": {
+          "type": "boolean"
+        },
+        "moving": {
+          "type": "boolean"
+        },
+        "out_of_reach": {
+          "type": "boolean"
+        }
       }
     },
     "servo": {
       "type": "object",
-      "required": ["pan_deg", "tilt_deg", "pan_target_deg", "tilt_target_deg", "motion_permitted",
-                   "human_lock", "fault"],
+      "required": [
+        "pan_deg",
+        "tilt_deg",
+        "position_source",
+        "pan_target_deg",
+        "tilt_target_deg",
+        "motion_permitted",
+        "fault"
+      ],
       "properties": {
-        "pan_deg": {"type": ["number", "null"]},
-        "tilt_deg": {"type": ["number", "null"]},
-        "pan_target_deg": {"type": ["number", "null"]},
-        "tilt_target_deg": {"type": ["number", "null"]},
-        "motion_permitted": {"type": "boolean"},
-        "human_lock": {"type": "boolean"},
-        "fault": {"type": ["string", "null"]}
+        "pan_deg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tilt_deg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "pan_target_deg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tilt_target_deg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "motion_permitted": {
+          "type": "boolean"
+        },
+        "fault": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position_source": {
+          "const": "commanded"
+        }
       }
     },
     "deterrence": {
       "type": "object",
-      "required": ["light", "siren", "light_remaining_s", "siren_remaining_s", "light_permitted",
-                   "siren_permitted", "relay_fault"],
+      "required": [
+        "light",
+        "siren",
+        "light_remaining_s",
+        "siren_remaining_s",
+        "light_permitted",
+        "siren_permitted",
+        "relay_fault"
+      ],
       "properties": {
-        "light": {"type": "boolean"},
-        "siren": {"type": "boolean"},
-        "light_remaining_s": {"type": "number"},
-        "siren_remaining_s": {"type": "number"},
-        "light_permitted": {"type": "boolean"},
-        "siren_permitted": {"type": "boolean"},
-        "relay_fault": {"type": ["string", "null"]}
+        "light": {
+          "type": "boolean"
+        },
+        "siren": {
+          "type": "boolean"
+        },
+        "light_remaining_s": {
+          "type": "number"
+        },
+        "siren_remaining_s": {
+          "type": "number"
+        },
+        "light_permitted": {
+          "type": "boolean"
+        },
+        "siren_permitted": {
+          "type": "boolean"
+        },
+        "relay_fault": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "health": {
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["ok", "summary"],
-        "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}}
+        "required": [
+          "ok",
+          "summary"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
       }
     },
-    "fault": {"type": ["string", "null"]}
+    "fault": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "object",
+      "properties": {
+        "system_mode": {
+          "enum": [
+            "mock",
+            "real"
+          ]
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "simulated": {
+          "type": "boolean"
+        },
+        "vision_source": {
+          "type": "string"
+        },
+        "deterrence_enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "episode": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "episode_id",
+        "label",
+        "confidence",
+        "started_mono",
+        "last_seen_mono",
+        "deterrence_applied"
+      ],
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9\\-_:.]{1,64}$"
+        },
+        "label": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "started_mono": {
+          "type": "number"
+        },
+        "last_seen_mono": {
+          "type": "number"
+        },
+        "deterrence_applied": {
+          "type": "boolean"
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "servo_motion": {
+          "type": "boolean"
+        },
+        "human_tracking": {
+          "type": "boolean"
+        },
+        "light": {
+          "type": "boolean"
+        },
+        "siren": {
+          "type": "boolean"
+        }
+      }
+    },
+    "human": {
+      "type": "object",
+      "required": [
+        "present",
+        "tracking_allowed",
+        "notify"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "tracking_allowed": {
+          "type": "boolean"
+        },
+        "notify": {
+          "type": "boolean"
+        }
+      }
+    },
+    "health_alerts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "loop": {
+      "type": "object",
+      "properties": {
+        "ticks": {
+          "type": "integer"
+        },
+        "max_gap_s": {
+          "type": "number"
+        },
+        "stalls": {
+          "type": "integer"
+        },
+        "overruns": {
+          "type": "integer"
+        }
+      }
+    }
   }
 }

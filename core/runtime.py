@@ -11,6 +11,7 @@ from core.controller import Controller
 from core.events import EventRecorder, JsonlRecorder
 from core.persist import FileStateStore, MemoryStateStore, StateStore
 from core.sdnotify import SystemdNotifier
+from core.status_file import StatusFileWriter
 from hardware.factory import build_hardware
 from hardware.interfaces import DEFAULT_CLOCK, Clock
 from vision.camera import (
@@ -145,6 +146,7 @@ def build_controller(
     vision: VisionFeed | None = None,
     state_store: StateStore | None = None,
     notifier: SystemdNotifier | None = None,
+    status_writer: StatusFileWriter | None = None,
     clock: Clock = DEFAULT_CLOCK,
 ) -> Controller:
     # Models load first: if a model file is missing or its classes do not
@@ -159,4 +161,12 @@ def build_controller(
         clock=clock,
         state_store=state_store if state_store is not None else make_state_store(cfg),
         notifier=notifier,
+        status_writer=status_writer if status_writer is not None else make_status_writer(cfg),
     )
+
+
+def make_status_writer(cfg: BeeGuardConfig) -> StatusFileWriter | None:
+    """Status snapshot for the cloud bridge (``telemetry.status_file``; "" = off)."""
+    if not cfg.telemetry.status_file:
+        return None
+    return StatusFileWriter(resolve_path(cfg.telemetry.status_file))

@@ -198,7 +198,7 @@ def test_human_notification_respects_its_threshold_and_has_no_position(clock) ->
     h.frames(det(HUMAN, 0.7), n=3)
     events = h.rec.of_type("human_detected")
     assert len(events) == 1  # once per presence episode
-    assert set(events[0].data) <= {"state", "confidence", "during_deterrence"}  # no bbox / image
+    assert set(events[0].data) <= {"human_episode_id", "state", "confidence", "during_deterrence"}  # no bbox / image
     h.frames(n=30, dt=0.2)  # 6 s of human-free frames
     assert not h.ctrl.human_present
     cleared = h.rec.of_type("human_cleared")

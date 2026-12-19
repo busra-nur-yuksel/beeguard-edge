@@ -1,8 +1,12 @@
-"""Structured status messages for logs today and a mobile app later.
+"""Structured status messages (events, status file, cloud bridge).
 
-Schema ``beeguard.status/2`` (JSON Schema: docs/telemetry/status.schema.json).
-A future bridge (MQTT, LoRaWAN, HTTP) only has to drain
-:class:`TelemetryOutbox`; no network code exists yet.
+Schema ``beeguard.status/3`` (JSON Schema: docs/telemetry/status.schema.json).
+The control process never talks to the network: the separate cloud bridge
+(``bridge/``) reads the event log and the periodic status file.
+
+/3 (19 Dec 2026) adds ``run_id``, ``mode``, ``episode``, ``permissions``,
+``human`` (replaces ``servo.human_lock``), ``health_alerts`` and ``loop``;
+servo angles are labelled with their source (no position feedback).
 
 Conventions: angles are logical degrees (0 = calibrated center), image
 positions are normalized 0..1, durations in seconds. ``mono`` is the
@@ -18,13 +22,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.aiming import AimStatus
-from core.events import BOOT_ID, clock_synchronized
+from core.events import BOOT_ID
 from hardware.interfaces import HealthStatus
 from hardware.relay import RelayBoard
 from hardware.servo import PanTilt
 from vision.tracking import Track
 
-SCHEMA = "beeguard.status/2"
+SCHEMA = "beeguard.status/3"
 
 
 def _r(x: float | None, nd: int = 2) -> float | None:
@@ -44,7 +48,7 @@ def target_info(track: Track | None) -> dict[str, Any] | None:
     }
 
 
-def servo_info(pan_tilt: PanTilt, motion_permitted: bool, human_lock: bool) -> dict[str, Any]:
+def servo_info(pan_tilt: PanTilt, motion_permitted: bool) -> dict[str, Any]:
     def target(axis: Any) -> float | None:
         phys = axis.target_physical
         return None if phys is None else _r(axis.to_logical(phys))
@@ -52,10 +56,12 @@ def servo_info(pan_tilt: PanTilt, motion_permitted: bool, human_lock: bool) -> d
     return {
         "pan_deg": _r(pan_tilt.pan.current_logical),
         "tilt_deg": _r(pan_tilt.tilt.current_logical),
+        # MG996R hobby servos report no position: these are the rate-limited
+        # commanded angles (an estimate of where the platform is).
+        "position_source": "commanded",
         "pan_target_deg": target(pan_tilt.pan),
         "tilt_target_deg": target(pan_tilt.tilt),
         "motion_permitted": motion_permitted,
-        "human_lock": human_lock,
         "fault": pan_tilt.fault_reason,
     }
 
@@ -100,25 +106,39 @@ def build_status(
     tracks: int,
     live: bool,
     motion_permitted: bool,
-    human_lock: bool,
     outputs_permitted: dict[str, bool],
     health: dict[str, HealthStatus],
+    run_id: str = "",
+    mode: dict[str, Any] | None = None,
+    episode: dict[str, Any] | None = None,
+    permissions: dict[str, bool] | None = None,
+    human: dict[str, bool] | None = None,
+    loop: dict[str, Any] | None = None,
+    clock_synced: bool | None = None,
 ) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "device_id": device_id,
         "boot_id": BOOT_ID,
+        "run_id": run_id,
         "mono": round(mono, 3),
         "wall": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-        "clock_synced": clock_synchronized(),
+        "clock_synced": clock_synced,
         "state": state,
         "live_actuators": live,
+        "mode": mode or {},
         "target": target_info(track),
         "tracks": tracks,
+        "episode": episode,
         "aim": aim_info(aim),
-        "servo": servo_info(pan_tilt, motion_permitted, human_lock),
+        "servo": servo_info(pan_tilt, motion_permitted),
         "deterrence": deterrence_info(relays, outputs_permitted),
+        "permissions": permissions or {},
+        # Human safety mode as a system state only: no position, image or count.
+        "human": human or {"present": False, "tracking_allowed": False, "notify": False},
         "health": health_info(health),
+        "health_alerts": sorted(name for name, h in health.items() if not h.ok),
+        "loop": loop or {},
         "fault": fault,
     }
 

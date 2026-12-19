@@ -13,7 +13,8 @@ import main
 def overlay(tmp_path):  # type: ignore[no-untyped-def]
     path = tmp_path / "test.toml"
     path.write_text(
-        f'[events]\ndirectory = "{tmp_path.as_posix()}"\n[persistence]\nenabled = false\n',
+        f'[events]\ndirectory = "{tmp_path.as_posix()}"\n[persistence]\nenabled = false\n'
+        f'[telemetry]\nstatus_file = "{(tmp_path / "status.json").as_posix()}"\n',
         encoding="utf-8",
     )
     return str(path)

@@ -154,6 +154,32 @@ class HumanSafetyConfig:
 
 
 @dataclass(frozen=True)
+class BridgeConfig:
+    """Cloud bridge (separate process, bridge_main.py) -> BeeGuard backend device API.
+
+    The control process never uses these settings for networking; it only writes
+    the event log and the status file that the bridge reads.
+    """
+
+    enabled: bool = False
+    backend_url: str = "http://localhost:8000"
+    credentials_file: str = "state/bridge_credentials.json"  # {"deviceId", "deviceKey"}; never in git/logs
+    queue_path: str = "state/bridge_queue.sqlite3"
+    queue_max_ops: int = 5000  # bounded: oldest updates dropped first, then oldest creates
+    heartbeat_interval_s: float = 30.0
+    update_interval_s: float = 10.0  # min. interval of lastSeenAt updates per threat
+    status_stale_s: float = 20.0  # older status file -> controller considered NOT running
+    request_timeout_s: float = 10.0
+    poll_interval_s: float = 1.0
+    max_backoff_s: float = 600.0
+    require_https: bool = False  # forced true on the field profile
+    # Windows development has no NTP status: treat "unknown" as synced (never on the Pi)
+    assume_clock_synced_if_unknown: bool = False
+    firmware_version: str = "beeguard-firmware-0.5"
+    upload_snapshots: bool = False  # real image upload stays off (Stage 5 decision)
+
+
+@dataclass(frozen=True)
 class PersistenceConfig:
     """Small state file so welfare limits survive restarts (activations, cooldown)."""
 
@@ -164,7 +190,9 @@ class PersistenceConfig:
 @dataclass(frozen=True)
 class TelemetryConfig:
     device_id: str = "beeguard-prototype"
-    outbox_size: int = 200  # bounded queue for a future network bridge (drop-oldest)
+    outbox_size: int = 200  # bounded in-process queue of status messages (drop-oldest)
+    status_file: str = "state/status.json"  # periodic snapshot for the cloud bridge ("" = off)
+    status_interval_s: float = 5.0  # written in every state, incl. IDLE and FAULT
 
 
 @dataclass(frozen=True)
@@ -369,6 +397,7 @@ class BeeGuardConfig:
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
     human_safety: HumanSafetyConfig = field(default_factory=HumanSafetyConfig)
+    bridge: BridgeConfig = field(default_factory=BridgeConfig)
     persistence: PersistenceConfig = field(default_factory=PersistenceConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     aiming: AimingConfig = field(default_factory=AimingConfig)
@@ -879,6 +908,20 @@ def _parse_human_safety(t: dict[str, Any]) -> HumanSafetyConfig:
     return cfg
 
 
+def _parse_bridge(t: dict[str, Any]) -> BridgeConfig:
+    cfg = _parse_flat(t, BridgeConfig, "bridge")
+    if not cfg.backend_url.startswith(("http://", "https://")):
+        raise ConfigError("bridge.backend_url must start with http:// or https://")
+    if cfg.require_https and not cfg.backend_url.startswith("https://"):
+        raise ConfigError("bridge.backend_url must use https (bridge.require_https)")
+    if cfg.queue_max_ops < 10:
+        raise ConfigError("bridge.queue_max_ops must be >= 10")
+    for name in ("heartbeat_interval_s", "update_interval_s", "status_stale_s", "request_timeout_s",
+                 "poll_interval_s", "max_backoff_s"):
+        _positive(getattr(cfg, name), f"bridge.{name}")
+    return cfg
+
+
 def _parse_persistence(t: dict[str, Any]) -> PersistenceConfig:
     cfg = _parse_flat(t, PersistenceConfig, "persistence")
     if cfg.enabled and not cfg.state_file:
@@ -892,6 +935,7 @@ def _parse_telemetry(t: dict[str, Any]) -> TelemetryConfig:
         raise ConfigError("telemetry.device_id must be 1..64 characters")
     if cfg.outbox_size < 1:
         raise ConfigError("telemetry.outbox_size must be >= 1")
+    _positive(cfg.status_interval_s, "telemetry.status_interval_s")
     return cfg
 
 
@@ -999,6 +1043,8 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
         raise ConfigError("aiming.max_off_target_s must not exceed deterrence.max_session_s")
     if (cfg.actuators_live or cfg.system.profile == "field") and cfg.relay.heartbeat_timeout_s <= 0:
         raise ConfigError("relay.heartbeat_timeout_s must be > 0 on real actuators / field profile")
+    if cfg.bridge.status_stale_s < 2 * cfg.telemetry.status_interval_s:
+        raise ConfigError("bridge.status_stale_s must be >= 2x telemetry.status_interval_s")
     if cfg.human_safety.notify_min_confidence < cfg.vision.human_min_confidence:
         raise ConfigError("human_safety.notify_min_confidence must be >= vision.human_min_confidence")
     if cfg.aiming.human_hold_s < cfg.controller.target_lost_s:
@@ -1016,6 +1062,11 @@ def _cross_check(cfg: BeeGuardConfig) -> None:
             raise ConfigError(
                 "profile 'field' refused: unvalidated safety items: " + ", ".join(unvalidated)
             )
+    if cfg.system.profile == "field":
+        if not cfg.bridge.backend_url.startswith("https://"):
+            raise ConfigError("profile 'field' requires bridge.backend_url to use https")
+        if cfg.bridge.assume_clock_synced_if_unknown:
+            raise ConfigError("profile 'field' refuses bridge.assume_clock_synced_if_unknown")
 
 
 def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfig:
@@ -1033,6 +1084,7 @@ def parse_config(raw: dict[str, Any], source: str = "<memory>") -> BeeGuardConfi
         tracking=_parse_tracking(_table(raw, "tracking", "")),
         permissions=_parse_permissions(_table(raw, "permissions", "")),
         human_safety=_parse_human_safety(_table(raw, "human_safety", "")),
+        bridge=_parse_bridge(_table(raw, "bridge", "")),
         persistence=_parse_persistence(_table(raw, "persistence", "")),
         telemetry=_parse_telemetry(_table(raw, "telemetry", "")),
         aiming=_parse_aiming(_table(raw, "aiming", "")),

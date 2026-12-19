@@ -57,7 +57,21 @@ def test_field_profile_allowed_when_all_validated(raw_config) -> None:  # type: 
         ch["validated"] = True
     raw_config["servo"]["pan"]["validated"] = True
     raw_config["servo"]["tilt"]["validated"] = True
+    # Stage 5 (19 Dec 2026): the field profile also requires an https backend.
+    raw_config["bridge"]["backend_url"] = "https://backend.example"
     assert parse_config(raw_config).system.profile == "field"
+
+
+def test_field_profile_requires_https_backend(raw_config) -> None:  # type: ignore[no-untyped-def]
+    raw_config["system"]["profile"] = "field"
+    for ch in raw_config["relay"]["channels"].values():
+        ch["validated"] = True
+    raw_config["servo"]["pan"]["validated"] = raw_config["servo"]["tilt"]["validated"] = True
+    with pytest.raises(ConfigError, match="https"):
+        parse_config(raw_config)
+    raw_config["bridge"].update(backend_url="https://backend.example", assume_clock_synced_if_unknown=True)
+    with pytest.raises(ConfigError, match="assume_clock_synced"):
+        parse_config(raw_config)
 
 
 def test_actuators_live_only_when_real_and_not_dry_run(raw_config) -> None:  # type: ignore[no-untyped-def]

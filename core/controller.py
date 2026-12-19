@@ -31,6 +31,8 @@ import gc
 import logging
 import threading
 import time
+import uuid
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -41,6 +43,7 @@ from core.events import EventRecorder
 from core.faults import TransientErrorTracker
 from core.persist import StateStore
 from core.sdnotify import SystemdNotifier
+from core.status_file import StatusFileWriter
 from core.policy import (
     Candidate,
     DeterrencePolicy,
@@ -120,6 +123,48 @@ def freeze_startup_heap() -> int:
     return gc.get_freeze_count()
 
 
+@dataclass
+class Episode:
+    """One confirmed animal threat, from target_confirmed until the wake ends.
+
+    ``episode_id`` is stable for every event of this threat and is used as the
+    backend's externalEventId (idempotent create / update / resolve).
+    """
+
+    episode_id: str
+    label: str
+    started_mono: float
+    confidence: float
+    last_seen_mono: float
+    deterrence_applied: bool = False
+    outputs: set[str] = field(default_factory=set)
+    deterrence_end_reason: str | None = None
+    deterrence_ended_mono: float | None = None
+
+    @property
+    def method(self) -> str | None:
+        """Backend deterrenceMethod: light | sound | light_sound (siren = "sound")."""
+        if not self.outputs:
+            return None
+        if self.outputs == {"light"}:
+            return "light"
+        if self.outputs == {"siren"}:
+            return "sound"
+        return "light_sound"
+
+    def result(self, target_lost_s: float) -> str:
+        """Truthful outcome: never claims that the animal was driven away."""
+        if not self.deterrence_applied:
+            return "not_applied"
+        reason = self.deterrence_end_reason or ""
+        if reason == "target lost":
+            return "no_longer_visible"
+        ended = self.deterrence_ended_mono
+        if reason.startswith("completed") and ended is not None and ended - self.last_seen_mono <= target_lost_s:
+            return "still_detected"
+        return "unknown"
+
+
 class Controller:
     def __init__(
         self,
@@ -134,6 +179,7 @@ class Controller:
         state_store: StateStore | None = None,
         outbox: TelemetryOutbox | None = None,
         notifier: SystemdNotifier | None = None,
+        status_writer: StatusFileWriter | None = None,
     ) -> None:
         self._cfg = cfg
         self._hw = hardware
@@ -146,6 +192,8 @@ class Controller:
         )
         self.outbox = outbox if outbox is not None else TelemetryOutbox(cfg.telemetry.outbox_size)
         self._notifier = notifier if notifier is not None else SystemdNotifier(env={})
+        self._status_writer = status_writer
+        self._next_status_file = 0.0
         self._tracker = TargetTracker(
             cfg.tracking,
             aim_point=(cfg.aiming.aim_x, cfg.aiming.aim_y),
@@ -168,6 +216,10 @@ class Controller:
         self._human_clear_frames = 0
         self._human_notified = False
         self._human_max_conf = 0.0
+        self.run_id = uuid.uuid4().hex[:12]  # episode ids are unique across restarts
+        self._episode_seq = 0
+        self._episode: Episode | None = None
+        self._human_episode_id: str | None = None
         self._human_tracking_allowed = (
             cfg.human_safety.track
             and hardware.motion_permitted
@@ -244,9 +296,16 @@ class Controller:
         return self._aimer
 
     def status(self) -> dict[str, Any]:
-        """Structured status (schema ``beeguard.status/1``), see core/telemetry.py."""
+        """Structured status (schema ``beeguard.status/3``), see core/telemetry.py.
+
+        Pure in-memory work: no file system or network access (clock sync is
+        added by the writer threads).
+        """
+        cfg = self._cfg
+        perms = self._policy.outputs_permitted()
+        ep = self._episode
         return build_status(
-            device_id=self._cfg.telemetry.device_id,
+            device_id=cfg.telemetry.device_id,
             mono=self._clock(),
             state=self._state.value,
             track=self._tracker.selected if self._state.value in ACTIVE_STATES else None,
@@ -255,11 +314,78 @@ class Controller:
             relays=self._hw.relays,
             fault=self._fault_reason,
             tracks=len(self._tracker.tracks),
-            live=self._cfg.actuators_live,
+            live=cfg.actuators_live,
             motion_permitted=self._hw.motion_permitted,
-            human_lock=self._human_present,
-            outputs_permitted=self._policy.outputs_permitted(),
+            outputs_permitted=perms,
             health=self._health,
+            run_id=self.run_id,
+            mode={
+                "system_mode": cfg.system.mode,
+                "dry_run": cfg.system.dry_run,
+                "profile": cfg.system.profile,
+                "simulated": not cfg.actuators_live,
+                "vision_source": cfg.vision.source,
+                "deterrence_enabled": cfg.deterrence.enabled,
+            },
+            episode=None if ep is None else {
+                "episode_id": ep.episode_id,
+                "label": ep.label,
+                "confidence": round(ep.confidence, 3),
+                "started_mono": round(ep.started_mono, 3),
+                "last_seen_mono": round(ep.last_seen_mono, 3),
+                "deterrence_applied": ep.deterrence_applied,
+            },
+            permissions={
+                "servo_motion": self._hw.motion_permitted,
+                "human_tracking": self._human_tracking_allowed,
+                "light": perms.get("light", False),
+                "siren": perms.get("siren", False),
+            },
+            human={
+                "present": self._human_present,
+                "tracking_allowed": self._human_tracking_allowed,
+                "notify": cfg.human_safety.notify,
+            },
+            loop={
+                "ticks": self.ticks,
+                "max_gap_s": round(self.max_loop_gap_s, 3),
+                "stalls": self.loop_stalls,
+                "overruns": self.loop_overruns,
+            },
+        )
+
+    @property
+    def episode(self) -> Episode | None:
+        return self._episode
+
+    def _next_episode_id(self, kind: str) -> str:
+        self._episode_seq += 1
+        return f"{kind}-{self.run_id}-{self._episode_seq}"
+
+    def _begin_episode(self, now: float) -> None:
+        assert self._target is not None
+        if self._episode is not None:  # re-confirmed within the same wake (e.g. after search)
+            self._episode.last_seen_mono = now
+            return
+        self._episode = Episode(self._next_episode_id("a"), self._target.label, now,
+                                self._target.confidence, now)
+
+    def _end_episode(self, reason: str) -> None:
+        ep = self._episode
+        if ep is None:
+            return
+        self._episode = None
+        self._rec.record(
+            "episode_ended",
+            episode_id=ep.episode_id,
+            label=ep.label,
+            reason=reason,
+            confidence=round(ep.confidence, 3),
+            started_mono=round(ep.started_mono, 3),
+            last_seen_mono=round(ep.last_seen_mono, 3),
+            deterrence_applied=ep.deterrence_applied,
+            deterrence_method=ep.method,
+            deterrence_result=ep.result(self._cfg.controller.target_lost_s),
         )
 
     @property
@@ -333,6 +459,7 @@ class Controller:
             relays = self._hw.relays
             relays.heartbeat()
             relays.check_timeouts()
+            self._maybe_status_file(self._clock())  # in every state, FAULT included
             if self._state is State.FAULT:
                 return
             now = self._clock()
@@ -440,7 +567,12 @@ class Controller:
         was_running = self._session.running
         self._session.stop("shutdown")
         if was_running:
-            self._rec.record("deterrence_stopped", label=self._session.label, reason="shutdown")
+            if self._episode is not None:
+                self._episode.deterrence_end_reason = "shutdown"
+                self._episode.deterrence_ended_mono = self._clock()
+            self._rec.record("deterrence_stopped", label=self._session.label, reason="shutdown",
+                             episode_id=None if self._episode is None else self._episode.episode_id)
+        self._end_episode("shutdown")
         self._hw.close()  # relays OFF and released first
         self._vision.set_active(False)
         try:
@@ -451,6 +583,11 @@ class Controller:
             self._rec.record("state", src=prev.value, dst=State.SHUTDOWN.value, reason=reason)
         self._rec.record("shutdown", reason=reason, ticks=self.ticks, overruns=self.loop_overruns,
                          loop_stalls=self.loop_stalls, max_loop_gap_s=round(self.max_loop_gap_s, 3))
+        if self._status_writer is not None:
+            try:
+                self._status_writer.close(final=self.status())
+            except Exception:
+                log.exception("status file close failed")
         self._rec.close()
 
     # ---- state handlers -------------------------------------------------------
@@ -484,8 +621,11 @@ class Controller:
             if target is not None:
                 chosen = self._tracker.select_label(target.label)
                 self._target = chosen.as_candidate() if chosen is not None else target
+                self._begin_episode(now)
+                assert self._episode is not None
                 self._rec.record(
                     "target_confirmed",
+                    episode_id=self._episode.episode_id,
                     label=self._target.label,
                     confidence=round(self._target.confidence, 3),
                     bbox=self._target.bbox,
@@ -519,7 +659,8 @@ class Controller:
                 return
             seen_now = self._update_target(track, now)
         if now - self._target_seen_at > self._cfg.controller.target_lost_s:
-            self._rec.record("target_lost", label=self._target.label, state=State.TRACKING.value,
+            self._rec.record("target_lost", episode_id=None if self._episode is None else self._episode.episode_id,
+                             label=self._target.label, state=State.TRACKING.value,
                              status=self.status())
             self._start_search(now)
             self._transition(State.DETECTING, "target lost")
@@ -576,7 +717,8 @@ class Controller:
                 return
             self._update_target(track, now)
         if now - self._target_seen_at > self._cfg.controller.target_lost_s:
-            self._rec.record("target_lost", label=self._target.label, state=State.DETERRENCE.value,
+            self._rec.record("target_lost", episode_id=None if self._episode is None else self._episode.episode_id,
+                             label=self._target.label, state=State.DETERRENCE.value,
                              status=self.status())
             self._end_deterrence("target lost")
             return
@@ -607,8 +749,14 @@ class Controller:
             return
         self._policy.record_activation()
         self._tracker.locked = True  # no target switching while outputs are on
+        ep = self._episode
+        if ep is not None:
+            ep.deterrence_applied = True
+            ep.outputs = {n for n, d in (("light", light_s), ("siren", siren_s)) if d > 0}
         self._rec.record(
             "deterrence_started",
+            episode_id=None if ep is None else ep.episode_id,
+            method=None if ep is None else ep.method,
             label=label,
             confidence=round(self._target.confidence, 3),
             light_s=light_s,
@@ -634,6 +782,7 @@ class Controller:
             self._session.stop_output(name, why)
             reasons.append(why)
             self._rec.record("deterrence_output_stopped", label=self._session.label,
+                             episode_id=None if self._episode is None else self._episode.episode_id,
                              output=name, reason=f"human present: {why}")
         if not reasons or self._session.active_outputs():
             return False  # nothing cut now (outputs ending on plan are handled by finished())
@@ -643,8 +792,13 @@ class Controller:
     def _end_deterrence(self, reason: str) -> None:
         failed = self._session.stop(reason)
         started = self._session.started_at
+        ep = self._episode
+        if ep is not None:
+            ep.deterrence_end_reason = reason
+            ep.deterrence_ended_mono = self._clock()
         self._rec.record(
             "deterrence_stopped",
+            episode_id=None if ep is None else ep.episode_id,
             label=self._session.label,
             reason=reason,
             duration_s=None if started is None else round(self._clock() - started, 3),
@@ -666,6 +820,8 @@ class Controller:
         self._last_block = None
         self._rec.record("state", src=src.value, dst=dst.value, reason=reason)
         log.info("state %s -> %s (%s)", src.value, dst.value, reason)
+        if dst in (State.COOLDOWN, State.IDLE, State.FAULT):
+            self._end_episode(reason)
 
         if dst is State.DETECTING:
             self._home_pending = False  # aiming takes over
@@ -749,7 +905,9 @@ class Controller:
             if hs.notify and not self._human_notified and best >= hs.notify_min_confidence:
                 self._human_notified = True
                 # No position, no image reference, no count: owner notification only.
-                self._rec.record("human_detected", state=self._state.value,
+                self._human_episode_id = self._next_episode_id("h")
+                self._rec.record("human_detected", human_episode_id=self._human_episode_id,
+                                 state=self._state.value,
                                  confidence=round(best, 3), during_deterrence=self._session.running)
             return
         if not self._human_present:
@@ -764,7 +922,8 @@ class Controller:
             self._rec.record("human_safety_released", clear_frames=self._human_clear_frames)
             if self._human_notified:
                 since = self._human_since if self._human_since is not None else now
-                self._rec.record("human_cleared", duration_s=round(now - since, 1),
+                self._rec.record("human_cleared", human_episode_id=self._human_episode_id,
+                                 duration_s=round(now - since, 1),
                                  max_confidence=round(self._human_max_conf, 3))
 
     def _stationary_since(self, pose_at_capture: tuple[float, float]) -> bool:
@@ -851,6 +1010,9 @@ class Controller:
         self._target_track_id = track.track_id
         self._target = track.as_candidate()
         self._target_seen_at = now
+        if self._episode is not None:
+            self._episode.last_seen_mono = now
+            self._episode.confidence = max(self._episode.confidence, self._target.confidence)
         return True
 
     def _start_search(self, now: float) -> None:
@@ -878,6 +1040,12 @@ class Controller:
             return
         if self._cfg.aiming.enabled:
             self._hw.pan_tilt.set_target(*target)
+
+    def _maybe_status_file(self, now: float) -> None:
+        if self._status_writer is None or now < self._next_status_file:
+            return
+        self._next_status_file = now + self._cfg.telemetry.status_interval_s
+        self._status_writer.submit(self.status())  # in-memory hand-off; the writer thread does I/O
 
     def _maybe_status(self, now: float) -> None:
         if self._state.value not in ACTIVE_STATES or now < self._next_status:

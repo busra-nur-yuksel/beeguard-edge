@@ -31,6 +31,7 @@ def sim_raw(**sections: dict[str, Any]) -> dict[str, Any]:
     raw = default_raw()
     raw["pir"]["warmup_s"] = 0.0
     raw["persistence"] = {"enabled": False}  # no shared state file between tests
+    raw["telemetry"]["status_file"] = ""  # no shared status file between tests
     raw["controller"].update(cooldown_s=5.0, detecting_timeout_s=5.0, max_tracking_s=10.0)
     raw["deterrence"]["enabled"] = True
     raw["deterrence"]["species"] = {

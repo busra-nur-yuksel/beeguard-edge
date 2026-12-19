@@ -26,7 +26,8 @@ from .sim_world import Body, WorldSim
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot deliver SIGTERM to a Python handler")
 def test_sigterm_shuts_down_cleanly(tmp_path) -> None:  # type: ignore[no-untyped-def]
     cfg = tmp_path / "t.toml"
-    cfg.write_text(f'[events]\ndirectory = "{tmp_path.as_posix()}"\n[persistence]\nenabled = false\n',
+    cfg.write_text(f'[events]\ndirectory = "{tmp_path.as_posix()}"\n[persistence]\nenabled = false\n'
+                   f'[telemetry]\nstatus_file = "{(tmp_path / "status.json").as_posix()}"\n',
                    encoding="utf-8")
     proc = subprocess.Popen([sys.executable, str(ROOT / "main.py"), "--config", str(cfg)],
                             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

@@ -1,6 +1,6 @@
 # BeeGuard dağıtım dosyaları (HAZIRLANDI, UYGULANMADI)
 
-Bu klasördeki dosyalar Raspberry Pi'ye **henüz uygulanmadı**. Kullanıcı gözetiminde, Aşama 6 (fiziksel testler ve kalibrasyon) güvenlik testlerinden sonra uygulanacak. Otomatik başlangıç servisi güvenlik testlerinden önce etkinleştirilmez (CLAUDE.md).
+Bu klasördeki dosyalar Raspberry Pi'ye **henüz uygulanmadı**. Kullanıcı gözetiminde, Aşama 6 (fiziksel testler ve kalibrasyon) güvenlik testlerinden sonra uygulanacak. Otomatik başlangıç servisi güvenlik testlerinden önce etkinleştirilmez.
 
 ## Koruma katmanları (K1)
 

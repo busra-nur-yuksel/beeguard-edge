@@ -1,8 +1,11 @@
 # BeeGuard
 
-BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Proje kuralları ve donanım referansı için [CLAUDE.md](CLAUDE.md) dosyasına bakın.
+BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan, pan-tilt platformuyla hedefe yönelen ve projektör/siren ile **zarar vermeden** caydıran Raspberry Pi 4 tabanlı bir prototiptir. Donanım bağlantıları ve güvenlik kararları bu README'de ve `docs/` altındadır.
 
-> **Durum: Aşama 5E (fotoğraf ve video entegrasyonu, simülasyonda) tamamlandı; 20 Aralık 2026. Onay bekliyor.**
+> **İlgili depo:** mobil uygulama ve backend (Expo, FastAPI, PostgreSQL/PostGIS):
+> [busra-nur-yuksel/beeguard-mobile](https://github.com/busra-nur-yuksel/beeguard-mobile)
+
+> **Durum (20 Aralık 2026): Yazılım geliştirme aşaması (Aşama 1–5E) tamamlandı.** Raspberry Pi, fiziksel kamera, röle, servo ve fiziksel telefon testleri **yapılmadı**; bunlar Aşama 6 ve 7'de, kullanıcı gözetiminde yapılacak. Hiçbir fiziksel güvenlik parametresi doğrulanmış değildir.
 >
 > **Geliştirme planı:**
 >
@@ -12,7 +15,7 @@ BeeGuard, arı kovanlarına yaklaşan hayvanları kamera ve YOLO ile algılayan,
 > - Aşama 5D: gelişmiş cihaz izleme (tamamlandı).
 > - Aşama 5E: fotoğraf ve video entegrasyonu (tamamlandı, simülasyonda). Ayrıntı: [docs/integration/media.md](docs/integration/media.md).
 >
-> Mevcut mobil platform (`E:\beeguard`) korundu, sıfırdan yazılmadı. Entegrasyon yalnızca mock donanım, sentetik kareler ve yerel Docker backend'iyle test edildi. Fiziksel telefonda (push, QR, video oynatma), fiziksel kamerada ve Pi'de test yapılmadı.
+> Mevcut mobil platform ([beeguard-mobile](https://github.com/busra-nur-yuksel/beeguard-mobile)) korundu, sıfırdan yazılmadı. Entegrasyon yalnızca mock donanım, sentetik kareler ve yerel Docker backend'iyle test edildi. Fiziksel telefonda (push, QR, video oynatma), fiziksel kamerada ve Pi'de test yapılmadı.
 > - Aşama 6: fiziksel testler ve kalibrasyon.
 > - Aşama 7: uçtan uca sistem testleri.
 >
